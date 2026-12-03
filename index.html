@@ -160,6 +160,19 @@
       return `${y}-${m}-${day}`;
     }
 
+    function subtractYearsMonthsStr(baseDateStr, years, months) {
+      const base = parseDateUTC(baseDateStr || getTodayStr());
+      const d = new Date(base);
+      const y = Number(years) || 0;
+      const m = Number(months) || 0;
+      d.setUTCFullYear(d.getUTCFullYear() - y);
+      d.setUTCMonth(d.getUTCMonth() - m);
+      const ry = d.getUTCFullYear();
+      const rm = String(d.getUTCMonth() + 1).padStart(2, '0');
+      const rd = String(d.getUTCDate()).padStart(2, '0');
+      return `${ry}-${rm}-${rd}`;
+    }
+
     function formatDurationKo(totalDays) {
       const d = Math.max(0, Math.round(totalDays || 0));
       if (d < 30) return `${d}일`;
@@ -591,14 +604,21 @@
         const statusMeta = ASSET_STATUS_META[statusKey] || ASSET_STATUS_META.active;
         const isClosed = statusKey === 'sold' || statusKey === 'disposed';
         const endRefDate = isClosed && item.disposedDate ? item.disposedDate : today;
+        const isUnknownPurchaseDate = item.purchaseDateMode === 'unknown';
+        const isEstimatedPurchaseDate = item.purchaseDateMode === 'approx';
         const ownedDays = Math.max(1, diffDaysStr(item.startDate, endRefDate));
-        const ownedDurationText = formatDurationKo(ownedDays);
+        const ownedDurationText = isUnknownPurchaseDate
+          ? `기록 ${formatDurationKo(ownedDays)} (구매일 미상)`
+          : isEstimatedPurchaseDate
+          ? `약 ${formatDurationKo(ownedDays)}`
+          : formatDurationKo(ownedDays);
 
         const purchasePrice = Number(item.purchasePrice) || 0;
+        const priceSource = item.priceSource || 'paid'; // 'paid' | 'gift' | 'unknown'
         const mLogs = Array.isArray(item.maintenanceLogs) ? item.maintenanceLogs : [];
         const maintenanceTotalCost = mLogs.reduce((acc, m) => acc + (Number(m.cost) || 0), 0);
         const totalAssetCost = purchasePrice + maintenanceTotalCost;
-        const dailyHoldingCost = totalAssetCost > 0 ? Math.round(totalAssetCost / ownedDays) : 0;
+        const dailyHoldingCost = !isUnknownPurchaseDate && totalAssetCost > 0 ? Math.round(totalAssetCost / ownedDays) : 0;
 
         let warrantyRemainingDays = null;
         let warrantyBadgeText = '';
@@ -626,6 +646,9 @@
           status: 'asset',
           statusMeta,
           isClosed,
+          isUnknownPurchaseDate,
+          isEstimatedPurchaseDate,
+          priceSource,
           ownedDays,
           ownedDurationText,
           purchasePrice,
@@ -769,6 +792,7 @@
       const cycleCost = unitPrice !== null ? Math.round(unitPrice * replaceQty) : null;
       const historySpent = itemHistories.reduce((acc, h) => acc + (Number(h.price) || 0), 0);
       const totalSpent = pStats.totalPurchasedSpent > 0 ? pStats.totalPurchasedSpent : historySpent;
+      const priceSource = item.priceSource || 'paid';
 
       const availableQty = linkedPool ? Number(linkedPool.quantity) || 0 : Number(item.stockCount) || 0;
       const lowThreshold = linkedPool ? Number(linkedPool.lowThreshold) || 0 : Number(item.lowThreshold) || 0;
@@ -793,6 +817,7 @@
         batteryPred,
         linkedPool,
         replaceQty,
+        priceSource,
         unitPrice,
         weightedAvgUnitPrice,
         cycleCost,
@@ -957,13 +982,22 @@
       }
 
       const categoryId = String(fd.get('categoryId') || appState.categories[0]?.id || 'cat-living');
-      const startDate = String(fd.get('startDate') || getTodayStr());
       const productVariant = String(fd.get('productVariant') || '').trim();
       const targetDevice = String(fd.get('targetDevice') || '').trim();
       const memo = String(fd.get('memo') || '').trim();
 
       if (kind === 'durable_asset') {
-        const purchasePrice = Math.max(0, Number(fd.get('purchasePrice')) || 0);
+        const purchaseDateMode = String(fd.get('purchaseDateMode') || 'exact');
+        let startDate = String(fd.get('startDate') || getTodayStr());
+        if (purchaseDateMode === 'approx') {
+          const approxYears = Math.max(0, Number(fd.get('approxYears')) || 0);
+          const approxMonths = Math.max(0, Number(fd.get('approxMonths')) || 0);
+          startDate = subtractYearsMonthsStr(getTodayStr(), approxYears, approxMonths);
+        } else if (purchaseDateMode === 'unknown') {
+          startDate = existing && existing.purchaseDateMode === 'unknown' ? existing.startDate : getTodayStr();
+        }
+        const priceSource = String(fd.get('priceSource') || 'paid');
+        const purchasePrice = priceSource === 'paid' ? Math.max(0, Number(fd.get('purchasePrice')) || 0) : 0;
         const assetStatus = String(fd.get('assetStatus') || 'active');
         const disposedDate = (assetStatus === 'sold' || assetStatus === 'disposed')
           ? String(fd.get('disposedDate') || getTodayStr())
@@ -979,6 +1013,8 @@
             targetDevice,
             categoryId,
             startDate,
+            purchaseDateMode,
+            priceSource,
             purchasePrice,
             assetStatus,
             disposedDate,
@@ -996,6 +1032,8 @@
             targetDevice,
             categoryId,
             startDate,
+            purchaseDateMode,
+            priceSource,
             purchasePrice,
             assetStatus,
             disposedDate,
@@ -1012,6 +1050,17 @@
       }
 
       const cycleDays = Math.max(1, Number(fd.get('cycleDays')) || 30);
+      const startInputMode = String(fd.get('startInputMode') || 'exact_date');
+      let startDate = String(fd.get('startDate') || getTodayStr());
+      if (startInputMode === 'used_days') {
+        const alreadyUsedDays = Math.max(0, Number(fd.get('alreadyUsedDays')) || 0);
+        startDate = addDaysStr(getTodayStr(), -alreadyUsedDays);
+      } else if (startInputMode === 'remaining_days') {
+        const remDays = Math.max(0, Number(fd.get('remainingDaysInput')) || 0);
+        const elapsedFromRem = Math.max(0, cycleDays - remDays);
+        startDate = addDaysStr(getTodayStr(), -elapsedFromRem);
+      }
+
       const cycleMode = String(fd.get('cycleMode') || 'manual');
       const parentAssetId = String(fd.get('parentAssetId') || '').trim();
       const batteryKind = kind === 'consumable' ? String(fd.get('batteryKind') || 'none') : 'none';
@@ -1047,9 +1096,10 @@
         });
         showToast('물품 정보가 수정되었습니다.', 'success');
       } else {
-        const bundlePrice = Math.max(0, Number(fd.get('bundlePrice')) || 0);
+        const priceSource = String(fd.get('priceSource') || 'paid');
+        const bundlePrice = priceSource === 'paid' ? Math.max(0, Number(fd.get('bundlePrice')) || 0) : 0;
         const bundleQty = Math.max(1, Number(fd.get('bundleQty')) || 1);
-        const unitPrice = bundlePrice > 0 ? Math.round(bundlePrice / bundleQty) : null;
+        const unitPrice = priceSource === 'paid' && bundlePrice > 0 ? Math.round(bundlePrice / bundleQty) : null;
         const initialStockCount = kind === 'rechargeable_device' || stockPoolId
           ? 0
           : Math.max(0, bundleQty - replaceQty);
@@ -1074,14 +1124,14 @@
         }
 
         const purchaseLogs = [];
-        if (kind !== 'rechargeable_device' && !stockPoolId && (bundlePrice > 0 || bundleQty > 1)) {
+        if (kind !== 'rechargeable_device' && !stockPoolId && (bundlePrice > 0 || bundleQty > 1 || priceSource !== 'paid')) {
           purchaseLogs.push({
             id: uid('pl'),
             date: startDate,
             packQty: bundleQty,
             packPrice: bundlePrice,
             unitPrice: unitPrice || 0,
-            note: bundleQty > 1 ? `${bundleQty}개 묶음 최초 구매` : '단품 최초 구매'
+            note: priceSource === 'gift' ? '🎁 선물 받음' : priceSource === 'unknown' ? '❓ 가격 미상' : bundleQty > 1 ? `${bundleQty}개 묶음 최초 구매` : '단품 최초 구매'
           });
         }
 
@@ -1104,6 +1154,7 @@
           replaceQty,
           stockCount: initialStockCount,
           lowThreshold,
+          priceSource,
           unitPrice,
           purchaseLogs,
           levelLogs: [],
@@ -1204,6 +1255,7 @@
             }
           } else {
             item.stockCount = Math.max(0, (Number(item.stockCount) || 0) + newBundleQty - useQty);
+            item.priceSource = 'paid';
             item.unitPrice = newUnit;
             item.purchaseLogs = item.purchaseLogs || [];
             item.purchaseLogs.push({
@@ -1782,6 +1834,7 @@
           const parentAsset = getParentAssetById(item.parentAssetId);
 
           if (m.isAsset) {
+            const priceLabel = m.priceSource === 'gift' ? '선물 받음' : m.priceSource === 'unknown' ? '가격 미상' : m.purchasePrice || 0;
             return {
               유형: getKindKoreanName(item.kind),
               물품명: item.name,
@@ -1793,8 +1846,8 @@
               '설정/평균 주기(일)': '-',
               '다음 예정일/D-Day': `누적 ${m.ownedDurationText}`,
               '용량/잔량(%)': '-',
-              '최신 단가(원)': m.purchasePrice || 0,
-              '가중 평균 단가(원)': m.purchasePrice || 0,
+              '최신 단가(원)': priceLabel,
+              '가중 평균 단가(원)': priceLabel,
               '1회 교체비용(원)': '-',
               '총 누적 지출(원)': m.totalAssetCost || 0,
               '여분 재고': '-',
@@ -1833,8 +1886,8 @@
             '설정/평균 주기(일)': m.effectiveCycleDays,
             '다음 예정일/D-Day': `${m.nextDueDate} (${m.dDayLabel})`,
             '용량/잔량(%)': volOrBatText,
-            '최신 단가(원)': m.isDevice ? '-' : m.unitPrice !== null ? m.unitPrice : 0,
-            '가중 평균 단가(원)': m.isDevice ? '-' : m.weightedAvgUnitPrice !== null ? m.weightedAvgUnitPrice : 0,
+            '최신 단가(원)': m.isDevice ? '-' : m.unitPrice !== null ? m.unitPrice : m.priceSource === 'gift' ? '선물 받음' : m.priceSource === 'unknown' ? '가격 미상' : 0,
+            '가중 평균 단가(원)': m.isDevice ? '-' : m.weightedAvgUnitPrice !== null ? m.weightedAvgUnitPrice : m.priceSource === 'gift' ? '선물 받음' : m.priceSource === 'unknown' ? '가격 미상' : 0,
             '1회 교체비용(원)': m.isDevice ? '-' : m.cycleCost || 0,
             '총 누적 지출(원)': m.isDevice ? '-' : m.totalSpent || 0,
             '여분 재고': m.isDevice ? '-' : m.linkedPool ? `공용(${m.linkedPool.name}) ${m.availableQty}개` : `${m.availableQty}개`,
@@ -1856,7 +1909,7 @@
             구매일: item.startDate || '-',
             '총 사용 일수(일)': m.ownedDays,
             '사용 기간 요약': m.ownedDurationText,
-            '초기 구매가(원)': m.purchasePrice || 0,
+            '초기 구매가(원)': m.priceSource === 'gift' ? '선물 받음' : m.priceSource === 'unknown' ? '가격 미상' : m.purchasePrice || 0,
             '누적 유지보수비(원)': m.maintenanceTotalCost || 0,
             '총 투입 비용(원)': m.totalAssetCost || 0,
             '일평균 보유 비용(원/일)': m.dailyHoldingCost || 0,
@@ -2107,14 +2160,34 @@
                 <div>
                   <div class="text-slate-400 text-[11px]">일평균 보유 비용</div>
                   <div class="font-bold text-indigo-600 dark:text-indigo-400 mt-0.5 tabular-nums">
-                    ${metrics.totalAssetCost > 0 ? `하루 ${formatKRW(metrics.dailyHoldingCost)}` : '금액 미등록'}
+                    ${
+                      metrics.isUnknownPurchaseDate
+                        ? '구매일 미상'
+                        : metrics.totalAssetCost > 0
+                        ? `하루 ${formatKRW(metrics.dailyHoldingCost)}`
+                        : metrics.priceSource === 'gift'
+                        ? '🎁 선물 받음'
+                        : metrics.priceSource === 'unknown'
+                        ? '❓ 가격 미상'
+                        : '금액 미등록'
+                    }
                   </div>
                 </div>
               </div>
 
               <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-                <span>구매일: ${item.startDate}</span>
-                <span>총 투입: <strong class="text-slate-700 dark:text-slate-200">${formatKRW(metrics.totalAssetCost)}</strong></span>
+                <span>${metrics.isUnknownPurchaseDate ? `기록 시작: ${item.startDate}` : metrics.isEstimatedPurchaseDate ? `추정 구매: ${item.startDate}` : `구매일: ${item.startDate}`}</span>
+                <span>
+                  ${
+                    metrics.totalAssetCost > 0
+                      ? `총 투입: <strong class="text-slate-700 dark:text-slate-200">${formatKRW(metrics.totalAssetCost)}</strong>`
+                      : metrics.priceSource === 'gift'
+                      ? '<strong class="text-indigo-600 dark:text-indigo-400">🎁 선물 수령품</strong>'
+                      : metrics.priceSource === 'unknown'
+                      ? '<strong class="text-slate-600 dark:text-slate-300">❓ 가격 미상</strong>'
+                      : '총 투입: <strong class="text-slate-700 dark:text-slate-200">0원</strong>'
+                  }
+                </span>
                 ${
                   metrics.linkedChildren.length > 0
                     ? `<span class="text-indigo-600 dark:text-indigo-400 font-semibold">연결 소모품 ${metrics.linkedChildren.length}개</span>`
@@ -2260,6 +2333,10 @@
                       ${
                         metrics.unitPrice !== null
                           ? `개당 ${formatKRW(metrics.unitPrice)} · 1회 ${formatKRW(metrics.cycleCost)}`
+                          : metrics.priceSource === 'gift'
+                          ? '🎁 선물 받음 (단가 미상)'
+                          : metrics.priceSource === 'unknown'
+                          ? '❓ 가격 미상'
                           : '단가 미입력'
                       }
                     </span>
@@ -2654,6 +2731,11 @@
       if (!open) return '';
       const item = editItemId ? appState.items.find((i) => i.id === editItemId) : null;
       const defaultKind = item ? item.kind : 'consumable';
+      const defaultPurchaseDateMode = item?.purchaseDateMode || 'exact';
+      const defaultPriceSource = item?.priceSource || 'paid';
+      const existingOwnedDays = item ? Math.max(0, diffDaysStr(item.startDate, getTodayStr())) : 0;
+      const defaultApproxYears = Math.floor(existingOwnedDays / 365);
+      const defaultApproxMonths = Math.floor((existingOwnedDays % 365) / 30);
       const assets = appState.items.filter((i) => i.kind === 'durable_asset' && i.id !== editItemId);
 
       return `
@@ -2706,11 +2788,6 @@
                 </div>
               </div>
 
-              <div>
-                <label class="block font-semibold mb-1">사용 시작일 / 구매일</label>
-                <input type="date" name="startDate" value="${item?.startDate || getTodayStr()}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
-              </div>
-
               <!-- 주기형(소모품/용량형/충전기기) 전용 필드 -->
               <div class="kind-section kind-consumable kind-volume_consumable kind-rechargeable_device space-y-3 ${defaultKind === 'durable_asset' ? 'hidden' : ''}">
                 <div class="grid grid-cols-2 gap-3">
@@ -2724,6 +2801,45 @@
                       <option value="manual" ${item?.cycleMode !== 'average' ? 'selected' : ''}>직접 설정 주기</option>
                       <option value="average" ${item?.cycleMode === 'average' ? 'selected' : ''}>실사용 평균 주기</option>
                     </select>
+                  </div>
+                </div>
+
+                <!-- 쓰던 물품 간편 시작일 입력 옵션 -->
+                <div class="rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700/80 p-3 space-y-2.5">
+                  <div class="flex items-center justify-between">
+                    <label class="font-bold text-slate-700 dark:text-slate-200">사용 시작일 / 현재 진행 상태</label>
+                    <span class="text-[11px] text-slate-400">쓰던 물품도 바로 등록 가능</span>
+                  </div>
+                  <select
+                    name="startInputMode"
+                    onchange="document.querySelectorAll('.start-mode-box').forEach(el => el.classList.add('hidden')); document.getElementById('start-mode-' + this.value).classList.remove('hidden');"
+                    class="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold"
+                  >
+                    <option value="exact_date" selected>📅 시작일(개봉·충전일) 직접 선택</option>
+                    <option value="used_days">⏪ 이미 ~일 사용함 (시작일 자동 역산)</option>
+                    <option value="remaining_days">⏩ 앞으로 ~일 남음 (권장 주기 기준 역산)</option>
+                  </select>
+
+                  <div id="start-mode-exact_date" class="start-mode-box">
+                    <input type="date" name="startDate" value="${item?.startDate || getTodayStr()}" class="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                  </div>
+
+                  <div id="start-mode-used_days" class="start-mode-box hidden space-y-1">
+                    <div class="flex items-center gap-2">
+                      <span class="text-slate-500 shrink-0">이미</span>
+                      <input type="number" name="alreadyUsedDays" min="0" value="${existingOwnedDays}" class="w-full px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                      <span class="text-slate-500 shrink-0">일째 사용 중</span>
+                    </div>
+                    <p class="text-[11px] text-slate-400">오늘 날짜에서 입력한 일수만큼 뺀 날짜를 시작일로 자동 기록합니다.</p>
+                  </div>
+
+                  <div id="start-mode-remaining_days" class="start-mode-box hidden space-y-1">
+                    <div class="flex items-center gap-2">
+                      <span class="text-slate-500 shrink-0">교체·충전까지</span>
+                      <input type="number" name="remainingDaysInput" min="0" value="15" class="w-full px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                      <span class="text-slate-500 shrink-0">일 정도 남음</span>
+                    </div>
+                    <p class="text-[11px] text-slate-400">위에서 입력한 권장 주기를 기준으로 경과 일수를 자동 역산합니다.</p>
                   </div>
                 </div>
 
@@ -2793,7 +2909,7 @@
                     <input type="number" name="replaceQty" min="1" value="${item?.replaceQty || 1}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
                   </div>
                   <div>
-                    <label class="block font-semibold mb-1">부족 알림 기준 (개)</label>
+                    <label class="block font-semibold mb-1">재고 부족 알림 기준</label>
                     <input type="number" name="lowThreshold" min="0" value="${item?.lowThreshold ?? 1}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
                   </div>
                 </div>
@@ -2801,32 +2917,91 @@
                 ${
                   item
                     ? `<div>
-                        <label class="block font-semibold mb-1">현재 여분 재고 수량 (공용 재고 미연결 시)</label>
+                        <label class="block font-semibold mb-1">현재 개별 여분 재고 (공용 재고 미연결 시)</label>
                         <input type="number" name="stockCount" min="0" value="${item.stockCount ?? 0}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
                       </div>`
-                    : `<div class="rounded-xl bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200/70 dark:border-sky-800/60 p-3 space-y-2">
-                        <div class="font-bold text-sky-900 dark:text-sky-300">묶음 구매 단가 & 초기 여분 재고 자동 계산</div>
+                    : `<div class="rounded-xl bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200/70 dark:border-sky-800/60 p-3 space-y-2.5">
+                        <div class="flex items-center justify-between gap-2">
+                          <span class="font-bold text-sky-900 dark:text-sky-300">가격 및 묶음 구매 정보</span>
+                          <select
+                            name="priceSource"
+                            onchange="document.getElementById('consumable-price-input-wrap').classList.toggle('hidden', this.value !== 'paid');"
+                            class="px-2 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold"
+                          >
+                            <option value="paid" selected>💳 직접 구매 (금액 입력)</option>
+                            <option value="gift">🎁 선물 받음</option>
+                            <option value="unknown">❓ 가격 미상</option>
+                          </select>
+                        </div>
                         <div class="grid grid-cols-2 gap-2.5">
-                          <div>
+                          <div id="consumable-price-input-wrap">
                             <label class="block text-[11px] mb-1">총 구매 금액 (원)</label>
                             <input type="number" name="bundlePrice" min="0" placeholder="예: 12000" class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
                           </div>
                           <div>
-                            <label class="block text-[11px] mb-1">구매 수량 (개/통)</label>
+                            <label class="block text-[11px] mb-1">보유/구매 수량 (개/통)</label>
                             <input type="number" name="bundleQty" min="1" value="1" class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
                           </div>
                         </div>
-                        <p class="text-[11px] text-slate-500">개당 단가(총 금액÷구매 수량)와 초기 여분 재고(구매 수량-1회 사용량)가 자동 계산됩니다.</p>
+                        <p class="text-[11px] text-slate-500">선물·가격 미상 선택 시 비용 통계를 왜곡하지 않고 수량과 교체 주기만 추적합니다.</p>
                       </div>`
                 }
               </div>
 
               <!-- 보유 물품(내구재) 전용 필드 -->
               <div class="kind-section kind-durable_asset space-y-3 ${defaultKind === 'durable_asset' ? '' : 'hidden'}">
-                <div class="grid grid-cols-2 gap-3">
-                  <div>
-                    <label class="block font-semibold mb-1">초기 구매 금액 (원)</label>
-                    <input type="number" name="purchasePrice" min="0" value="${item?.purchasePrice || 0}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                <div class="rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/70 dark:border-indigo-800/50 p-3 space-y-2.5">
+                  <label class="block font-bold text-indigo-900 dark:text-indigo-300">구매일 / 사용 시작 시점</label>
+                  <select
+                    name="purchaseDateMode"
+                    onchange="document.querySelectorAll('.asset-date-box').forEach(el => el.classList.add('hidden')); document.getElementById('asset-date-' + this.value).classList.remove('hidden');"
+                    class="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold"
+                  >
+                    <option value="exact" ${defaultPurchaseDateMode === 'exact' ? 'selected' : ''}>📅 정확한 구매일 직접 입력</option>
+                    <option value="approx" ${defaultPurchaseDateMode === 'approx' ? 'selected' : ''}>🕰️ 기억 안 남 · 대략 ~년 ~개월 전 구매</option>
+                    <option value="unknown" ${defaultPurchaseDateMode === 'unknown' ? 'selected' : ''}>❓ 구매일 미상 (오늘부터 사용 기록 시작)</option>
+                  </select>
+
+                  <div id="asset-date-exact" class="asset-date-box ${defaultPurchaseDateMode === 'exact' ? '' : 'hidden'}">
+                    <input type="date" name="startDate" value="${item?.startDate || getTodayStr()}" class="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                  </div>
+
+                  <div id="asset-date-approx" class="asset-date-box space-y-1.5 ${defaultPurchaseDateMode === 'approx' ? '' : 'hidden'}">
+                    <div class="grid grid-cols-2 gap-2">
+                      <div class="flex items-center gap-1.5">
+                        <input type="number" name="approxYears" min="0" max="60" value="${defaultApproxYears}" class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                        <span class="shrink-0 text-slate-500">년</span>
+                      </div>
+                      <div class="flex items-center gap-1.5">
+                        <input type="number" name="approxMonths" min="0" max="11" value="${defaultApproxMonths}" class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                        <span class="shrink-0 text-slate-500">개월 전 구매</span>
+                      </div>
+                    </div>
+                    <p class="text-[11px] text-slate-500">오늘 날짜에서 입력한 연·개월만큼 역산해 추정 구매일을 자동 기록합니다.</p>
+                  </div>
+
+                  <div id="asset-date-unknown" class="asset-date-box ${defaultPurchaseDateMode === 'unknown' ? '' : 'hidden'}">
+                    <p class="text-[11px] text-slate-500">구매 시점을 알 수 없는 물품입니다. 오늘부터 앞으로 사용한 기간만 카운트하며 일평균 비용 계산에서 제외됩니다.</p>
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div class="space-y-1.5">
+                    <div class="flex items-center justify-between">
+                      <label class="block font-semibold">구매 금액 / 출처</label>
+                      <select
+                        name="priceSource"
+                        onchange="document.getElementById('asset-price-input-box').classList.toggle('hidden', this.value !== 'paid');"
+                        class="px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold"
+                      >
+                        <option value="paid" ${defaultPriceSource === 'paid' ? 'selected' : ''}>💳 직접 구매</option>
+                        <option value="gift" ${defaultPriceSource === 'gift' ? 'selected' : ''}>🎁 선물 받음</option>
+                        <option value="unknown" ${defaultPriceSource === 'unknown' ? 'selected' : ''}>❓ 가격 미상</option>
+                      </select>
+                    </div>
+                    <div id="asset-price-input-box" class="${defaultPriceSource === 'paid' ? '' : 'hidden'}">
+                      <input type="number" name="purchasePrice" min="0" value="${item?.purchasePrice || 0}" placeholder="초기 구매 금액 (원)" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                    </div>
                   </div>
                   <div>
                     <label class="block font-semibold mb-1">소유 상태</label>
@@ -3018,11 +3193,33 @@
                 </div>
                 <div class="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3">
                   <div class="text-[11px] text-slate-400">일평균 보유 비용</div>
-                  <div class="text-sm font-extrabold text-indigo-600 dark:text-indigo-400 mt-1">${formatKRW(metrics.dailyHoldingCost)}/일</div>
+                  <div class="text-sm font-extrabold text-indigo-600 dark:text-indigo-400 mt-1">
+                    ${
+                      metrics.isUnknownPurchaseDate
+                        ? '구매일 미상'
+                        : metrics.totalAssetCost > 0
+                        ? `${formatKRW(metrics.dailyHoldingCost)}/일`
+                        : metrics.priceSource === 'gift'
+                        ? '🎁 선물 받음'
+                        : metrics.priceSource === 'unknown'
+                        ? '❓ 가격 미상'
+                        : '금액 미등록'
+                    }
+                  </div>
                 </div>
                 <div class="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3">
                   <div class="text-[11px] text-slate-400">총 투입 비용</div>
-                  <div class="text-sm font-extrabold mt-1">${formatKRW(metrics.totalAssetCost)}</div>
+                  <div class="text-sm font-extrabold mt-1">
+                    ${
+                      metrics.totalAssetCost > 0
+                        ? formatKRW(metrics.totalAssetCost)
+                        : metrics.priceSource === 'gift'
+                        ? '🎁 선물 수령'
+                        : metrics.priceSource === 'unknown'
+                        ? '❓ 가격 미상'
+                        : '0원'
+                    }
+                  </div>
                 </div>
               </div>
 
@@ -3128,6 +3325,10 @@
                       ? `${metrics.itemHistories.length}회`
                       : metrics.unitPrice !== null
                       ? `${formatKRW(metrics.unitPrice)}`
+                      : metrics.priceSource === 'gift'
+                      ? '🎁 선물'
+                      : metrics.priceSource === 'unknown'
+                      ? '❓ 미상'
                       : '-'
                   }
                 </div>
