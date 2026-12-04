@@ -3,7 +3,7 @@
  * 이후에는 인터넷 없이도 실행됩니다. 앱을 수정해 GitHub에 올렸다면
  * 아래 CACHE_VERSION 숫자를 올려주세요(구버전 캐시 정리용).
  */
-const CACHE_VERSION = 'v2';
+const CACHE_VERSION = 'v3';
 const CACHE_NAME = 'cycle-note-' + CACHE_VERSION;
 const TAILWIND_URL = 'https://cdn.tailwindcss.com';
 const APP_FILES = [

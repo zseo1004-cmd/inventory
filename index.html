@@ -104,7 +104,7 @@
       },
       modals: {
         summaryDetail: { open: false, type: null },
-        stockPools: { open: false },
+        stockPools: { open: false, editPoolId: null },
         restockPurchase: { open: false, targetType: null, targetId: null },
         maintenanceLog: { open: false, itemId: null },
         levelLog: { open: false, itemId: null },
@@ -577,7 +577,98 @@
       return appState.items.find((i) => i.id === id && i.kind === 'durable_asset') || null;
     }
 
-    function computePurchaseStats(purchaseLogs, fallbackUnitPrice) {
+    /**
+     * 묶음 구매 로트(Lot) 배열 정규화 및 선입선출(FIFO) 소비 시뮬레이션
+     * - 기존에 산 물품은 기존 구매 당시 단가를 유지하고, 새로 산 묶음은 새 개당 단가로 분리 추적합니다.
+     */
+    function normalizePurchaseLots(purchaseLogs, currentQty, fallbackUnitPrice) {
+      const logs = Array.isArray(purchaseLogs)
+        ? [...purchaseLogs].sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')))
+        : [];
+      const targetQty = Math.max(0, Number(currentQty) || 0);
+
+      if (logs.length === 0) {
+        if (targetQty > 0 && fallbackUnitPrice !== null && fallbackUnitPrice !== undefined) {
+          return [
+            {
+              date: '',
+              modelName: '',
+              purchaseStore: '',
+              packQty: targetQty,
+              remainingQty: targetQty,
+              unitPrice: Number(fallbackUnitPrice) || 0,
+              note: '기초 재고'
+            }
+          ];
+        }
+        return [];
+      }
+
+      const lots = logs.map((l) => {
+        const q = Math.max(0, Number(l.packQty) || 0);
+        const p = Math.max(0, Number(l.packPrice) || 0);
+        const u = l.unitPrice !== undefined && l.unitPrice !== null
+          ? Number(l.unitPrice)
+          : q > 0 && p > 0
+          ? Math.round(p / q)
+          : Number(fallbackUnitPrice) || 0;
+        return {
+          id: l.id,
+          date: l.date || '',
+          modelName: l.modelName || '',
+          purchaseStore: l.purchaseStore || '',
+          packQty: q,
+          packPrice: p,
+          remainingQty: q,
+          unitPrice: u,
+          note: l.note || ''
+        };
+      });
+
+      const totalPurchased = lots.reduce((sum, lot) => sum + lot.packQty, 0);
+      if (totalPurchased <= 0) return [];
+
+      let toConsume = Math.max(0, totalPurchased - targetQty);
+      for (let i = 0; i < lots.length && toConsume > 0; i++) {
+        const take = Math.min(lots[i].remainingQty, toConsume);
+        lots[i].remainingQty -= take;
+        toConsume -= take;
+      }
+
+      // 수동 재고 증가로 총 구매 수량보다 현재 재고가 많아진 경우 최신 로트에 반영
+      if (targetQty > totalPurchased && lots.length > 0) {
+        lots[lots.length - 1].remainingQty += targetQty - totalPurchased;
+      }
+
+      return lots.filter((lot) => lot.remainingQty > 0);
+    }
+
+    /**
+     * 선입선출(FIFO) 기준 이번 교체 수량(useQty)의 실제 소요 비용 계산
+     * (기존 재고가 2개 남았고 4개를 교체할 때: 기존 2개는 기존 단가 + 새 묶음 2개는 새 단가로 정확히 합산)
+     */
+    function calculateFifoConsumptionCost(purchaseLogs, prevAvailableQty, useQty, fallbackUnitPrice) {
+      const lots = normalizePurchaseLots(purchaseLogs, prevAvailableQty, fallbackUnitPrice);
+      let need = Math.max(1, Number(useQty) || 1);
+      let costSum = 0;
+      let accountedQty = 0;
+
+      for (let i = 0; i < lots.length && need > 0; i++) {
+        const take = Math.min(lots[i].remainingQty, need);
+        costSum += take * (Number(lots[i].unitPrice) || 0);
+        need -= take;
+        accountedQty += take;
+      }
+
+      if (need > 0 && fallbackUnitPrice !== null && fallbackUnitPrice !== undefined) {
+        costSum += need * (Number(fallbackUnitPrice) || 0);
+        accountedQty += need;
+      }
+
+      return accountedQty > 0 ? Math.round(costSum) : null;
+    }
+
+    function computePurchaseStats(purchaseLogs, fallbackUnitPrice, currentQty = null) {
       const logs = Array.isArray(purchaseLogs) ? purchaseLogs : [];
       let totalQty = 0;
       let totalSpent = 0;
@@ -597,12 +688,21 @@
         ? Math.round(totalSpent / totalQty)
         : latestUnitPrice;
 
+      const activeLots = currentQty !== null
+        ? normalizePurchaseLots(logs, currentQty, latestUnitPrice)
+        : [];
+      const currentFifoUnitPrice = activeLots.length > 0
+        ? activeLots[0].unitPrice
+        : latestUnitPrice;
+
       return {
         latestUnitPrice,
+        currentFifoUnitPrice,
         weightedAvgUnitPrice,
         totalPurchasedQty: totalQty,
         totalPurchasedSpent: totalSpent,
-        logCount: logs.length
+        logCount: logs.length,
+        activeLots
       };
     }
 
@@ -780,35 +880,40 @@
 
       const nextDueDate = addDaysStr(item.startDate, effectiveCycleDays);
       const remainingDays = diffDaysStr(today, nextDueDate);
-      const progressPct = Math.max(0, Math.round((elapsedDays / Math.max(1, effectiveCycleDays)) * 100));
+      const progressPct = Math.min(100, Math.max(0, Math.round((elapsedDays / Math.max(1, effectiveCycleDays)) * 100)));
+      const status = remainingDays < 0 ? 'overdue' : remainingDays <= 7 ? 'approaching' : 'normal';
+      const dDayLabel =
+        remainingDays < 0
+          ? `${Math.abs(remainingDays)}일 초과`
+          : remainingDays === 0
+          ? '오늘 예정'
+          : `D-${remainingDays}`;
 
-      let status = 'normal';
-      if (remainingDays < 0 || progressPct >= 100) {
-        status = 'overdue';
-      } else if (remainingDays <= 7 || progressPct >= 80) {
-        status = 'approaching';
-      }
-
-      let dDayLabel = '';
-      if (remainingDays > 0) dDayLabel = `D-${remainingDays}`;
-      else if (remainingDays === 0) dDayLabel = 'D-Day (오늘)';
-      else dDayLabel = `D+${Math.abs(remainingDays)} 초과`;
-
-      // 묶음 구매 단가 및 재고 계산
+      // 묶음 구매 단가 및 재고 계산 (기존 재고 로트 단가 보존 + 새 구매 단가 분리)
       const linkedPool = getStockPoolById(item.stockPoolId);
       const replaceQty = Math.max(1, Number(item.replaceQty) || 1);
+      const availableQty = linkedPool ? Number(linkedPool.quantity) || 0 : Number(item.stockCount) || 0;
       const pStats = linkedPool
-        ? computePurchaseStats(linkedPool.purchaseLogs, linkedPool.unitPrice)
-        : computePurchaseStats(item.purchaseLogs, item.unitPrice);
+        ? computePurchaseStats(linkedPool.purchaseLogs, linkedPool.unitPrice, availableQty)
+        : computePurchaseStats(item.purchaseLogs, item.unitPrice, availableQty);
 
       const unitPrice = pStats.latestUnitPrice;
+      const currentFifoUnitPrice = pStats.currentFifoUnitPrice;
       const weightedAvgUnitPrice = pStats.weightedAvgUnitPrice;
-      const cycleCost = unitPrice !== null ? Math.round(unitPrice * replaceQty) : null;
+      const cycleCost = availableQty > 0
+        ? calculateFifoConsumptionCost(
+            linkedPool ? linkedPool.purchaseLogs : item.purchaseLogs,
+            availableQty,
+            replaceQty,
+            unitPrice
+          )
+        : unitPrice !== null
+        ? Math.round(unitPrice * replaceQty)
+        : null;
       const historySpent = itemHistories.reduce((acc, h) => acc + (Number(h.price) || 0), 0);
       const totalSpent = pStats.totalPurchasedSpent > 0 ? pStats.totalPurchasedSpent : historySpent;
       const priceSource = item.priceSource || 'paid';
 
-      const availableQty = linkedPool ? Number(linkedPool.quantity) || 0 : Number(item.stockCount) || 0;
       const lowThreshold = linkedPool ? Number(linkedPool.lowThreshold) || 0 : Number(item.lowThreshold) || 0;
       const isLowStock = !isDevice && availableQty <= lowThreshold;
 
@@ -833,7 +938,9 @@
         replaceQty,
         priceSource,
         unitPrice,
+        currentFifoUnitPrice,
         weightedAvgUnitPrice,
+        activeLots: pStats.activeLots,
         cycleCost,
         totalSpent,
         availableQty,
@@ -866,12 +973,20 @@
       renderApp();
     }
 
-    function openStockPoolsModal() {
-      appState.modals.stockPools = { open: true };
+    function openStockPoolsModal(editPoolId = null) {
+      appState.modals.stockPools = { open: true, editPoolId };
       renderApp();
     }
     function closeStockPoolsModal() {
-      appState.modals.stockPools = { open: false };
+      appState.modals.stockPools = { open: false, editPoolId: null };
+      renderApp();
+    }
+    function startEditStockPool(poolId) {
+      appState.modals.stockPools = { open: true, editPoolId: poolId };
+      renderApp();
+    }
+    function cancelEditStockPool() {
+      appState.modals.stockPools = { open: true, editPoolId: null };
       renderApp();
     }
 
@@ -1136,6 +1251,8 @@
               pool.purchaseLogs.push({
                 id: uid('pl'),
                 date: startDate,
+                modelName,
+                purchaseStore,
                 packQty: bundleQty,
                 packPrice: bundlePrice,
                 unitPrice,
@@ -1150,6 +1267,8 @@
           purchaseLogs.push({
             id: uid('pl'),
             date: startDate,
+            modelName,
+            purchaseStore,
             packQty: bundleQty,
             packPrice: bundlePrice,
             unitPrice: unitPrice || 0,
@@ -1228,75 +1347,111 @@
         const nextVol = Math.max(0.1, Number(fd.get('nextVolumeAmount')) || oldVol);
         const nextUnit = String(fd.get('nextVolumeUnit') || oldUnit);
         const nextVariant = String(fd.get('nextProductVariant') || item.productVariant || '').trim();
-        const nextBasis = String(fd.get('nextCycleBasis') || 'proportional');
-
-        if (nextBasis === 'reset_new') {
-          appState.histories = appState.histories.filter((h) => h.itemId !== item.id);
-          item.cycleMode = 'manual';
-          const customDays = Math.max(1, Number(fd.get('nextManualDays')) || item.cycleDays);
-          item.cycleDays = customDays;
-        } else if (nextBasis === 'manual') {
-          item.cycleMode = 'manual';
-          item.cycleDays = Math.max(1, Number(fd.get('nextManualDays')) || item.cycleDays);
-        } else {
-          item.cycleMode = 'average';
-          const projectedDays = Math.max(1, Math.round(nextVol / Math.max(0.05, dailyCons)));
-          item.cycleDays = projectedDays;
-        }
+        const nextCycleBasis = String(fd.get('nextCycleBasis') || 'proportional');
+        const nextManualDays = Math.max(1, Number(fd.get('nextManualDays')) || item.cycleDays || 30);
 
         item.volumeAmount = nextVol;
         item.volumeUnit = nextUnit;
         item.productVariant = nextVariant;
         item.levelLogs = [];
-      } else if (item.kind === 'rechargeable_device') {
-        const beforePct = fd.get('beforeBatteryPct') !== '' ? Number(fd.get('beforeBatteryPct')) : null;
-        const afterPct = fd.get('afterBatteryPct') !== '' ? Number(fd.get('afterBatteryPct')) : 100;
-        historyEntry.beforeBatteryPct = beforePct;
-        historyEntry.afterBatteryPct = afterPct;
+
+        if (nextCycleBasis === 'reset_new') {
+          appState.histories = appState.histories.filter((h) => h.itemId !== item.id);
+          item.cycleMode = 'manual';
+          item.cycleDays = nextManualDays;
+        } else if (nextCycleBasis === 'manual') {
+          item.cycleMode = 'manual';
+          item.cycleDays = nextManualDays;
+        } else {
+          item.cycleMode = 'average';
+          item.cycleDays = Math.max(1, Math.round(nextVol / Math.max(0.05, dailyCons)));
+        }
+      }
+
+      if (item.kind === 'rechargeable_device') {
+        const beforePct = Number(fd.get('beforeBatteryPct'));
+        const afterPct = Number(fd.get('afterBatteryPct'));
+        historyEntry.beforeBatteryPct = !isNaN(beforePct) ? beforePct : null;
+        historyEntry.afterBatteryPct = !isNaN(afterPct) ? afterPct : 100;
         item.levelLogs = [];
       }
 
-      // 재구매 묶음 및 재고 차감 처리
+      // 재구매 묶음 및 재고 차감 처리 (기존 재고는 기존 단가로 먼저 소진, 새로 산 묶음은 새 개당 단가로 기록)
       if (item.kind !== 'rechargeable_device') {
         const useQty = Math.max(1, Number(item.replaceQty) || 1);
         const pool = getStockPoolById(item.stockPoolId);
+        const newModelName = String(fd.get('newModelName') || '').trim();
+        const newPurchaseStore = String(fd.get('newPurchaseStore') || '').trim();
 
         if (hasNewBundle) {
           const newUnit = newBundlePrice > 0 ? Math.round(newBundlePrice / newBundleQty) : (item.unitPrice || 0);
           if (pool) {
-            pool.quantity = Math.max(0, (Number(pool.quantity) || 0) + newBundleQty - useQty);
-            if (newBundlePrice > 0) {
+            const prevPoolQty = Number(pool.quantity) || 0;
+            if (newBundlePrice > 0 || newBundleQty > 0) {
               pool.unitPrice = newUnit;
               pool.purchaseLogs = pool.purchaseLogs || [];
               pool.purchaseLogs.push({
                 id: uid('pl'),
                 date: endDate,
+                modelName: newModelName || pool.modelName || '',
+                purchaseStore: newPurchaseStore || pool.purchaseStore || '',
                 packQty: newBundleQty,
                 packPrice: newBundlePrice,
                 unitPrice: newUnit,
-                note: `${item.name} 교체 시 재구매`
+                note: `${item.name} 교체 시 재구매 (${newBundleQty}개입)`
               });
             }
+            historyEntry.price = calculateFifoConsumptionCost(
+              pool.purchaseLogs,
+              prevPoolQty + newBundleQty,
+              useQty,
+              newUnit
+            ) ?? Math.round(newUnit * useQty);
+            pool.quantity = Math.max(0, prevPoolQty + newBundleQty - useQty);
           } else {
-            item.stockCount = Math.max(0, (Number(item.stockCount) || 0) + newBundleQty - useQty);
+            const prevItemQty = Number(item.stockCount) || 0;
             item.priceSource = 'paid';
             item.unitPrice = newUnit;
+            if (newModelName) item.modelName = newModelName;
+            if (newPurchaseStore) item.purchaseStore = newPurchaseStore;
             item.purchaseLogs = item.purchaseLogs || [];
             item.purchaseLogs.push({
               id: uid('pl'),
               date: endDate,
+              modelName: newModelName || item.modelName || '',
+              purchaseStore: newPurchaseStore || item.purchaseStore || '',
               packQty: newBundleQty,
               packPrice: newBundlePrice,
               unitPrice: newUnit,
-              note: `${newBundleQty}개 묶음 재구매`
+              note: `${newBundleQty}개 묶음 재구매 (개당 ${formatKRW(newUnit)})`
             });
+            historyEntry.price = calculateFifoConsumptionCost(
+              item.purchaseLogs,
+              prevItemQty + newBundleQty,
+              useQty,
+              newUnit
+            ) ?? Math.round(newUnit * useQty);
+            item.stockCount = Math.max(0, prevItemQty + newBundleQty - useQty);
           }
-          historyEntry.price = Math.round(newUnit * useQty);
         } else {
           if (pool) {
-            pool.quantity = Math.max(0, (Number(pool.quantity) || 0) - useQty);
+            const prevPoolQty = Number(pool.quantity) || 0;
+            historyEntry.price = calculateFifoConsumptionCost(
+              pool.purchaseLogs,
+              prevPoolQty,
+              useQty,
+              pool.unitPrice
+            ) ?? historyEntry.price;
+            pool.quantity = Math.max(0, prevPoolQty - useQty);
           } else {
-            item.stockCount = Math.max(0, (Number(item.stockCount) || 0) - useQty);
+            const prevItemQty = Number(item.stockCount) || 0;
+            historyEntry.price = calculateFifoConsumptionCost(
+              item.purchaseLogs,
+              prevItemQty,
+              useQty,
+              item.unitPrice
+            ) ?? historyEntry.price;
+            item.stockCount = Math.max(0, prevItemQty - useQty);
           }
         }
       }
@@ -1323,6 +1478,8 @@
       const date = String(fd.get('date') || getTodayStr());
       const packQty = Math.max(1, Number(fd.get('packQty')) || 1);
       const packPrice = Math.max(0, Number(fd.get('packPrice')) || 0);
+      const modelName = String(fd.get('modelName') || '').trim();
+      const purchaseStore = String(fd.get('purchaseStore') || '').trim();
       const note = String(fd.get('note') || '').trim();
       const unitPrice = packPrice > 0 ? Math.round(packPrice / packQty) : 0;
 
@@ -1331,31 +1488,39 @@
         if (!pool) return;
         pool.quantity = (Number(pool.quantity) || 0) + packQty;
         if (packPrice > 0) pool.unitPrice = unitPrice;
+        if (modelName) pool.modelName = modelName;
+        if (purchaseStore) pool.purchaseStore = purchaseStore;
         pool.purchaseLogs = pool.purchaseLogs || [];
         pool.purchaseLogs.push({
           id: uid('pl'),
           date,
+          modelName: modelName || pool.modelName || '',
+          purchaseStore: purchaseStore || pool.purchaseStore || '',
           packQty,
           packPrice,
           unitPrice,
-          note: note || `${packQty}개 입고`
+          note: note || `${packQty}개 묶음 입고 (개당 ${formatKRW(unitPrice)})`
         });
-        showToast(`${pool.name} 재고 +${packQty}개가 추가되었습니다.`, 'success');
+        showToast(`${pool.name} 재고 +${packQty}개 (개당 ${formatKRW(unitPrice)})가 추가되었습니다.`, 'success');
       } else {
         const item = appState.items.find((i) => i.id === targetId);
         if (!item) return;
         item.stockCount = (Number(item.stockCount) || 0) + packQty;
         if (packPrice > 0) item.unitPrice = unitPrice;
+        if (modelName) item.modelName = modelName;
+        if (purchaseStore) item.purchaseStore = purchaseStore;
         item.purchaseLogs = item.purchaseLogs || [];
         item.purchaseLogs.push({
           id: uid('pl'),
           date,
+          modelName: modelName || item.modelName || '',
+          purchaseStore: purchaseStore || item.purchaseStore || '',
           packQty,
           packPrice,
           unitPrice,
-          note: note || `${packQty}개 묶음 입고`
+          note: note || `${packQty}개 묶음 입고 (개당 ${formatKRW(unitPrice)})`
         });
-        showToast(`${item.name} 여분 재고 +${packQty}개가 추가되었습니다.`, 'success');
+        showToast(`${item.name} 여분 재고 +${packQty}개 (개당 ${formatKRW(unitPrice)})가 추가되었습니다.`, 'success');
       }
 
       saveState();
@@ -1422,6 +1587,9 @@
       const fd = new FormData(e.target);
       const name = String(fd.get('name') || '').trim();
       if (!name) return;
+      const modelName = String(fd.get('modelName') || '').trim();
+      const purchaseStore = String(fd.get('purchaseStore') || '').trim();
+      const purchaseDate = String(fd.get('purchaseDate') || getTodayStr());
       const quantity = Math.max(0, Number(fd.get('quantity')) || 0);
       const lowThreshold = Math.max(0, Number(fd.get('lowThreshold')) || 2);
       const packPrice = Math.max(0, Number(fd.get('packPrice')) || 0);
@@ -1431,17 +1599,22 @@
       if (quantity > 0 || packPrice > 0) {
         purchaseLogs.push({
           id: uid('pl'),
-          date: getTodayStr(),
+          date: purchaseDate,
+          modelName,
+          purchaseStore,
           packQty: quantity || 1,
           packPrice,
           unitPrice,
-          note: '공용 재고 풀 초기 등록'
+          note: `공용 재고 풀 초기 등록 (${quantity || 1}개입)`
         });
       }
 
       appState.stockPools.push({
         id: uid('pool'),
         name,
+        modelName,
+        purchaseStore,
+        purchaseDate,
         quantity,
         lowThreshold,
         unitPrice,
@@ -1450,7 +1623,34 @@
 
       saveState();
       renderApp();
-      showToast(`공용 재고 '${name}'이(가) 추가되었습니다.`, 'success');
+      showToast(`공용 재고 '${name}' (개당 ${formatKRW(unitPrice)})이(가) 추가되었습니다.`, 'success');
+    }
+
+    function handleUpdateStockPool(e) {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const poolId = String(fd.get('poolId') || '');
+      const pool = getStockPoolById(poolId);
+      if (!pool) return;
+
+      const name = String(fd.get('name') || '').trim();
+      if (!name) {
+        showToast('공용 재고 이름을 입력해 주세요.', 'error');
+        return;
+      }
+
+      pool.name = name;
+      pool.modelName = String(fd.get('modelName') || '').trim();
+      pool.purchaseStore = String(fd.get('purchaseStore') || '').trim();
+      pool.purchaseDate = String(fd.get('purchaseDate') || pool.purchaseDate || getTodayStr());
+      pool.quantity = Math.max(0, Number(fd.get('quantity')) || 0);
+      pool.lowThreshold = Math.max(0, Number(fd.get('lowThreshold')) || 0);
+      pool.unitPrice = Math.max(0, Number(fd.get('unitPrice')) || 0);
+
+      appState.modals.stockPools.editPoolId = null;
+      saveState();
+      renderApp();
+      showToast(`공용 재고 '${pool.name}' 정보가 수정되었습니다.`, 'success');
     }
 
     function deleteStockPool(poolId) {
@@ -1464,6 +1664,9 @@
           appState.items.forEach((i) => {
             if (i.stockPoolId === poolId) i.stockPoolId = '';
           });
+          if (appState.modals.stockPools.editPoolId === poolId) {
+            appState.modals.stockPools.editPoolId = null;
+          }
           saveState();
           renderApp();
           showToast('공용 재고 풀이 삭제되었습니다.', 'info');
@@ -2362,7 +2565,11 @@
                     <span>
                       ${
                         metrics.unitPrice !== null
-                          ? `개당 ${formatKRW(metrics.unitPrice)} · 1회 ${formatKRW(metrics.cycleCost)}`
+                          ? `${
+                              metrics.activeLots.length > 1
+                                ? `기존 ${formatKRW(metrics.currentFifoUnitPrice)} / 최신 ${formatKRW(metrics.unitPrice)}`
+                                : `개당 ${formatKRW(metrics.currentFifoUnitPrice)}`
+                            } · 1회 ${formatKRW(metrics.cycleCost)}`
                           : metrics.priceSource === 'gift'
                           ? '🎁 선물 받음 (단가 미상)'
                           : metrics.priceSource === 'unknown'
@@ -2976,13 +3183,33 @@
                         </div>
                         <div class="grid grid-cols-2 gap-2.5">
                           <div id="consumable-price-input-wrap">
-                            <label class="block text-[11px] mb-1">총 구매 금액 (원)</label>
-                            <input type="number" name="bundlePrice" min="0" placeholder="예: 12000" class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                            <label class="block text-[11px] mb-1">묶음 총 구매 금액 (원)</label>
+                            <input
+                              type="number"
+                              id="reg-bundle-price"
+                              name="bundlePrice"
+                              min="0"
+                              placeholder="예: 12000"
+                              oninput="const p=Number(document.getElementById('reg-bundle-price')?.value||0); const q=Math.max(1,Number(document.getElementById('reg-bundle-qty')?.value||1)); document.getElementById('reg-unit-preview').textContent = p>0 ? '개당 ' + Math.round(p/q).toLocaleString('ko-KR') + '원' : '금액 입력 시 자동 계산';"
+                              class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                            />
                           </div>
                           <div>
-                            <label class="block text-[11px] mb-1">보유/구매 수량 (개/통)</label>
-                            <input type="number" name="bundleQty" min="1" value="1" class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                            <label class="block text-[11px] mb-1">묶음 낱개 개수 (개/통)</label>
+                            <input
+                              type="number"
+                              id="reg-bundle-qty"
+                              name="bundleQty"
+                              min="1"
+                              value="1"
+                              oninput="const p=Number(document.getElementById('reg-bundle-price')?.value||0); const q=Math.max(1,Number(document.getElementById('reg-bundle-qty')?.value||1)); document.getElementById('reg-unit-preview').textContent = p>0 ? '개당 ' + Math.round(p/q).toLocaleString('ko-KR') + '원' : '금액 입력 시 자동 계산';"
+                              class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                            />
                           </div>
+                        </div>
+                        <div class="flex items-center justify-between text-[11px] pt-0.5">
+                          <span class="text-slate-500">자동 산출 개당 단가:</span>
+                          <strong id="reg-unit-preview" class="text-sky-700 dark:text-sky-300">금액 입력 시 자동 계산</strong>
                         </div>
                         <p class="text-[11px] text-slate-500">선물·가격 미상 선택 시 비용 통계를 왜곡하지 않고 수량과 교체 주기만 추적합니다.</p>
                       </div>`
@@ -3170,14 +3397,47 @@
                         <input type="checkbox" name="hasNewBundle" onchange="document.getElementById('new-bundle-fields').classList.toggle('hidden', !this.checked)" class="rounded" />
                         <span>새 묶음(패키지) 구매해서 교체/개봉함 (가격 변동 반영)</span>
                       </label>
-                      <div id="new-bundle-fields" class="hidden grid grid-cols-2 gap-2 pt-1">
-                        <div>
-                          <label class="block text-[11px] mb-1">새 묶음 총 결제 금액 (원)</label>
-                          <input type="number" name="newBundlePrice" min="0" placeholder="예: 9600" class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                      <p class="text-[11px] text-slate-500">기존에 남은 재고(${metrics.availableQty}개)는 기존 구매 단가(${formatKRW(metrics.currentFifoUnitPrice)})로 먼저 소진되고, 새 묶음은 새 개당 단가로 기록됩니다.</p>
+                      <div id="new-bundle-fields" class="hidden space-y-2 pt-1">
+                        <div class="grid grid-cols-2 gap-2">
+                          <div>
+                            <label class="block text-[11px] mb-1">새 묶음 총 결제 금액 (원)</label>
+                            <input
+                              type="number"
+                              id="comp-bundle-price"
+                              name="newBundlePrice"
+                              min="0"
+                              placeholder="예: 9600"
+                              oninput="const p=Number(document.getElementById('comp-bundle-price')?.value||0); const q=Math.max(1,Number(document.getElementById('comp-bundle-qty')?.value||1)); document.getElementById('comp-unit-preview').textContent = p>0 ? '개당 ' + Math.round(p/q).toLocaleString('ko-KR') + '원' : '-';"
+                              class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                            />
+                          </div>
+                          <div>
+                            <label class="block text-[11px] mb-1">새 묶음 낱개 개수 (개)</label>
+                            <input
+                              type="number"
+                              id="comp-bundle-qty"
+                              name="newBundleQty"
+                              min="1"
+                              value="1"
+                              oninput="const p=Number(document.getElementById('comp-bundle-price')?.value||0); const q=Math.max(1,Number(document.getElementById('comp-bundle-qty')?.value||1)); document.getElementById('comp-unit-preview').textContent = p>0 ? '개당 ' + Math.round(p/q).toLocaleString('ko-KR') + '원' : '-';"
+                              class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                            />
+                          </div>
                         </div>
-                        <div>
-                          <label class="block text-[11px] mb-1">새 묶음 구매 수량 (개)</label>
-                          <input type="number" name="newBundleQty" min="1" value="1" class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                        <div class="grid grid-cols-2 gap-2">
+                          <div>
+                            <label class="block text-[11px] mb-1">새 모델명 (변경 시)</label>
+                            <input type="text" name="newModelName" placeholder="${escapeHTML(item.modelName || '기존과 동일 시 비움')}" class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                          </div>
+                          <div>
+                            <label class="block text-[11px] mb-1">새 구매처 (변경 시)</label>
+                            <input type="text" name="newPurchaseStore" placeholder="${escapeHTML(item.purchaseStore || '예: 쿠팡, 다이소')}" class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                          </div>
+                        </div>
+                        <div class="flex items-center justify-between text-[11px] text-sky-700 dark:text-sky-300 font-semibold">
+                          <span>새 묶음 개당 단가:</span>
+                          <span id="comp-unit-preview">-</span>
                         </div>
                       </div>
                     </div>`
@@ -3359,13 +3619,13 @@
                 <div class="text-[11px] text-sky-600 dark:text-sky-400 font-semibold">${metrics.dDayLabel}</div>
               </div>
               <div class="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3">
-                <div class="text-[11px] text-slate-400">${metrics.isDevice ? '누적 충전 횟수' : '최신 / 가중평균 단가'}</div>
+                <div class="text-[11px] text-slate-400">${metrics.isDevice ? '누적 충전 횟수' : '현재 소진 / 최신 단가'}</div>
                 <div class="text-sm font-extrabold mt-1">
                   ${
                     metrics.isDevice
                       ? `${metrics.itemHistories.length}회`
                       : metrics.unitPrice !== null
-                      ? `${formatKRW(metrics.unitPrice)}`
+                      ? `${formatKRW(metrics.currentFifoUnitPrice)}`
                       : metrics.priceSource === 'gift'
                       ? '🎁 선물'
                       : metrics.priceSource === 'unknown'
@@ -3374,8 +3634,8 @@
                   }
                 </div>
                 ${
-                  !metrics.isDevice && metrics.weightedAvgUnitPrice !== null
-                    ? `<div class="text-[11px] text-slate-400">평균 ${formatKRW(metrics.weightedAvgUnitPrice)}</div>`
+                  !metrics.isDevice && metrics.unitPrice !== null
+                    ? `<div class="text-[11px] text-slate-400">최신 ${formatKRW(metrics.unitPrice)} · 평균 ${formatKRW(metrics.weightedAvgUnitPrice)}</div>`
                     : ''
                 }
               </div>
@@ -3386,6 +3646,28 @@
                 </div>
               </div>
             </div>
+
+            ${
+              !metrics.isDevice && metrics.activeLots.length > 0
+                ? `<div class="space-y-2">
+                    <h3 class="text-xs font-bold text-slate-500">🏷️ 보유 재고 단가별 구성 (기존가 → 신규가 순차 소진)</h3>
+                    <div class="space-y-1.5">
+                      ${metrics.activeLots
+                        .map(
+                          (lot, idx) => `
+                          <div class="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 text-xs">
+                            <div class="min-w-0">
+                              <span class="font-bold text-slate-800 dark:text-slate-100">${idx === 0 ? '① 우선 소진' : `② 대기 #${idx + 1}`}</span>
+                              <span class="text-slate-500 ml-1.5">${lot.date || '기초'} ${lot.purchaseStore ? `· 🛒 ${escapeHTML(lot.purchaseStore)}` : ''} ${lot.modelName ? `· ${escapeHTML(lot.modelName)}` : ''}</span>
+                            </div>
+                            <span class="font-semibold text-sky-700 dark:text-sky-300 shrink-0 tabular-nums">잔여 ${lot.remainingQty}개 · 개당 ${formatKRW(lot.unitPrice)}</span>
+                          </div>`
+                        )
+                        .join('')}
+                    </div>
+                  </div>`
+                : ''
+            }
 
             <!-- 누적 이력 타임라인 -->
             <div class="space-y-2">
@@ -3432,9 +3714,10 @@
     function renderRestockPurchaseModal() {
       const { open, targetType, targetId } = appState.modals.restockPurchase;
       if (!open || !targetId) return '';
-      const targetName = targetType === 'pool'
-        ? getStockPoolById(targetId)?.name
-        : appState.items.find((i) => i.id === targetId)?.name;
+      const targetObj = targetType === 'pool'
+        ? getStockPoolById(targetId)
+        : appState.items.find((i) => i.id === targetId);
+      const targetName = targetObj?.name;
 
       return `
         <div class="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 animate-fade-in" onclick="closeRestockPurchaseModal()">
@@ -3444,23 +3727,57 @@
               <button type="button" onclick="closeRestockPurchaseModal()" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 cursor-pointer">✕</button>
             </div>
             <form onsubmit="handleRestockPurchaseSubmit(event)" class="space-y-3 text-xs">
+              <p class="text-[11px] text-slate-500 bg-slate-50 dark:bg-slate-800/70 p-2.5 rounded-xl">
+                기존에 남은 재고는 <strong>기존 구매 당시 개당 단가</strong>를 그대로 유지하고, 새로 추가하는 묶음만 <strong>새 개당 단가</strong>로 분리 기록됩니다.
+              </p>
               <div>
-                <label class="block font-semibold mb-1">구매/입고일</label>
+                <label class="block font-semibold mb-1">구매 / 입고일</label>
                 <input type="date" name="date" value="${getTodayStr()}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
               </div>
               <div class="grid grid-cols-2 gap-3">
                 <div>
-                  <label class="block font-semibold mb-1">추가 구매 수량 (개)</label>
-                  <input type="number" name="packQty" min="1" value="4" required class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                  <label class="block font-semibold mb-1">모델명 (품번)</label>
+                  <input type="text" name="modelName" value="${escapeHTML(targetObj?.modelName || '')}" placeholder="예: LR6-AA" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                </div>
+                <div>
+                  <label class="block font-semibold mb-1">구매처</label>
+                  <input type="text" name="purchaseStore" value="${escapeHTML(targetObj?.purchaseStore || '')}" placeholder="예: 쿠팡, 다이소" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                </div>
+              </div>
+              <div class="grid grid-cols-2 gap-3">
+                <div>
+                  <label class="block font-semibold mb-1">묶음 낱개 개수 (개)</label>
+                  <input
+                    type="number"
+                    id="restock-pack-qty"
+                    name="packQty"
+                    min="1"
+                    value="4"
+                    required
+                    oninput="const p=Number(document.getElementById('restock-pack-price')?.value||0); const q=Math.max(1,Number(document.getElementById('restock-pack-qty')?.value||1)); document.getElementById('restock-unit-preview').textContent = p>0 ? '개당 ' + Math.round(p/q).toLocaleString('ko-KR') + '원' : '금액 입력 시 자동 계산';"
+                    class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                  />
                 </div>
                 <div>
                   <label class="block font-semibold mb-1">묶음 총 결제 금액 (원)</label>
-                  <input type="number" name="packPrice" min="0" placeholder="예: 3200" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                  <input
+                    type="number"
+                    id="restock-pack-price"
+                    name="packPrice"
+                    min="0"
+                    placeholder="예: 3200"
+                    oninput="const p=Number(document.getElementById('restock-pack-price')?.value||0); const q=Math.max(1,Number(document.getElementById('restock-pack-qty')?.value||1)); document.getElementById('restock-unit-preview').textContent = p>0 ? '개당 ' + Math.round(p/q).toLocaleString('ko-KR') + '원' : '금액 입력 시 자동 계산';"
+                    class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                  />
                 </div>
+              </div>
+              <div class="flex items-center justify-between px-3 py-2 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 text-[11px]">
+                <span class="text-slate-600 dark:text-slate-300">이번 묶음 개당 단가:</span>
+                <strong id="restock-unit-preview" class="text-emerald-700 dark:text-emerald-300">금액 입력 시 자동 계산</strong>
               </div>
               <div>
                 <label class="block font-semibold mb-1">메모 (선택)</label>
-                <input type="text" name="note" placeholder="예: 쿠팡 로켓배송 재구매" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                <input type="text" name="note" placeholder="예: 할인 행사 재구매" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
               </div>
               <div class="flex justify-end gap-2 pt-2">
                 <button type="button" onclick="closeRestockPurchaseModal()" class="px-4 py-2 rounded-xl font-semibold bg-slate-100 dark:bg-slate-800 cursor-pointer">취소</button>
@@ -3549,7 +3866,8 @@
     }
 
     function renderStockPoolsModal() {
-      if (!appState.modals.stockPools.open) return '';
+      const { open, editPoolId } = appState.modals.stockPools;
+      if (!open) return '';
       return `
         <div class="fixed inset-0 z-40 bg-slate-950/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 animate-fade-in" onclick="closeStockPoolsModal()">
           <div class="modal-scroll-area w-full sm:max-w-lg max-h-[88vh] overflow-y-auto rounded-t-3xl sm:rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl p-5 sm:p-6 space-y-4" onclick="event.stopPropagation()">
@@ -3558,25 +3876,93 @@
               <button type="button" onclick="closeStockPoolsModal()" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 cursor-pointer">✕</button>
             </div>
 
-            <div class="space-y-2">
+            <div class="space-y-2.5">
               ${
                 appState.stockPools.length === 0
                   ? '<p class="text-xs text-slate-400 text-center py-3">등록된 공용 재고가 없습니다.</p>'
                   : appState.stockPools
                       .map((pool) => {
-                        const pStats = computePurchaseStats(pool.purchaseLogs, pool.unitPrice);
+                        const pStats = computePurchaseStats(pool.purchaseLogs, pool.unitPrice, pool.quantity);
+                        if (editPoolId === pool.id) {
+                          return `
+                            <form onsubmit="handleUpdateStockPool(event)" class="p-3.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-300/80 dark:border-amber-700/60 space-y-2.5 text-xs">
+                              <input type="hidden" name="poolId" value="${pool.id}" />
+                              <div class="flex items-center justify-between">
+                                <span class="font-bold text-amber-900 dark:text-amber-300">공용 재고 수정</span>
+                                <button type="button" onclick="cancelEditStockPool()" class="text-slate-400 hover:text-slate-700 cursor-pointer">취소</button>
+                              </div>
+                              <div class="grid grid-cols-2 gap-2">
+                                <div>
+                                  <label class="block text-[11px] font-semibold mb-1">공용 재고 이름 *</label>
+                                  <input type="text" name="name" required value="${escapeHTML(pool.name)}" class="w-full px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                                </div>
+                                <div>
+                                  <label class="block text-[11px] font-semibold mb-1">구매 날짜</label>
+                                  <input type="date" name="purchaseDate" value="${pool.purchaseDate || getTodayStr()}" class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                                </div>
+                              </div>
+                              <div class="grid grid-cols-2 gap-2">
+                                <div>
+                                  <label class="block text-[11px] mb-1">모델명 (품번)</label>
+                                  <input type="text" name="modelName" value="${escapeHTML(pool.modelName || '')}" placeholder="예: LR6-AA" class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                                </div>
+                                <div>
+                                  <label class="block text-[11px] mb-1">구매처</label>
+                                  <input type="text" name="purchaseStore" value="${escapeHTML(pool.purchaseStore || '')}" placeholder="예: 쿠팡, 다이소" class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                                </div>
+                              </div>
+                              <div class="grid grid-cols-3 gap-2">
+                                <div>
+                                  <label class="block text-[11px] mb-1">현재 보유량 (개)</label>
+                                  <input type="number" name="quantity" min="0" value="${pool.quantity}" class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                                </div>
+                                <div>
+                                  <label class="block text-[11px] mb-1">부족 알림 기준</label>
+                                  <input type="number" name="lowThreshold" min="0" value="${pool.lowThreshold}" class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                                </div>
+                                <div>
+                                  <label class="block text-[11px] mb-1">개당 단가 (원)</label>
+                                  <input type="number" name="unitPrice" min="0" value="${pool.unitPrice || 0}" class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                                </div>
+                              </div>
+                              <div class="flex justify-end gap-1.5 pt-1">
+                                <button type="button" onclick="cancelEditStockPool()" class="px-3 py-1.5 rounded-lg font-semibold bg-slate-200/80 dark:bg-slate-800 cursor-pointer">취소</button>
+                                <button type="submit" class="px-3.5 py-1.5 rounded-lg font-bold bg-amber-600 hover:bg-amber-700 text-white cursor-pointer">수정 저장</button>
+                              </div>
+                            </form>`;
+                        }
                         return `
-                          <div class="flex items-center justify-between p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 text-xs">
-                            <div>
-                              <div class="font-bold text-sm">${escapeHTML(pool.name)}</div>
-                              <div class="text-slate-500 mt-0.5">
-                                보유 <strong>${pool.quantity}개</strong> · 최신 ${formatKRW(pStats.latestUnitPrice)}/개 · 평균 ${formatKRW(pStats.weightedAvgUnitPrice)}/개
+                          <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 text-xs space-y-1.5">
+                            <div class="flex items-center justify-between gap-2">
+                              <div class="min-w-0">
+                                <div class="font-bold text-sm truncate">${escapeHTML(pool.name)}</div>
+                                <div class="text-[11px] text-slate-400 truncate">
+                                  ${[pool.modelName, pool.purchaseStore ? `🛒 ${pool.purchaseStore}` : '', pool.purchaseDate ? `📅 ${pool.purchaseDate}` : ''].filter(Boolean).map(escapeHTML).join(' · ') || '상세 정보 미입력'}
+                                </div>
+                              </div>
+                              <div class="flex items-center gap-1 shrink-0">
+                                <button type="button" onclick="openRestockPurchaseModal('pool', '${pool.id}')" class="px-2.5 py-1.5 rounded-lg font-semibold bg-amber-500 hover:bg-amber-600 text-white cursor-pointer">+ 충전</button>
+                                <button type="button" onclick="startEditStockPool('${pool.id}')" class="px-2 py-1.5 rounded-lg font-semibold bg-slate-200/80 hover:bg-slate-300/80 text-slate-700 dark:bg-slate-700 dark:text-slate-200 cursor-pointer">수정</button>
+                                <button type="button" onclick="deleteStockPool('${pool.id}')" class="px-2 py-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer">삭제</button>
                               </div>
                             </div>
-                            <div class="flex items-center gap-1.5">
-                              <button type="button" onclick="openRestockPurchaseModal('pool', '${pool.id}')" class="px-2.5 py-1.5 rounded-lg font-semibold bg-amber-500 text-white cursor-pointer">+ 충전</button>
-                              <button type="button" onclick="deleteStockPool('${pool.id}')" class="px-2 py-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer">삭제</button>
+                            <div class="text-slate-500">
+                              보유 <strong>${pool.quantity}개</strong> (기준 ${pool.lowThreshold}개) · 현재 소진 <strong>${formatKRW(pStats.currentFifoUnitPrice)}/개</strong> · 최신 ${formatKRW(pStats.latestUnitPrice)}/개
                             </div>
+                            ${
+                              pStats.activeLots.length > 1
+                                ? `<div class="pt-1 border-t border-slate-200/70 dark:border-slate-700/70 flex flex-wrap gap-1.5 text-[11px]">
+                                    ${pStats.activeLots
+                                      .map(
+                                        (lot, idx) =>
+                                          `<span class="px-2 py-0.5 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                                            ${idx === 0 ? '기존' : `추가#${idx + 1}`}: ${lot.remainingQty}개 (${formatKRW(lot.unitPrice)}/개)
+                                          </span>`
+                                      )
+                                      .join('')}
+                                  </div>`
+                                : ''
+                            }
                           </div>`;
                       })
                       .join('')
@@ -3586,12 +3972,58 @@
             <form onsubmit="handleCreateStockPool(event)" class="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2.5 text-xs">
               <div class="font-bold">새 공용 재고 풀 등록</div>
               <div class="grid grid-cols-2 gap-2">
-                <input type="text" name="name" required placeholder="예: CR2032 동전 건전지" class="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
-                <input type="number" name="quantity" min="0" placeholder="초기 보유 수량 (개)" class="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                <div>
+                  <label class="block text-[11px] mb-1">공용 재고 이름 *</label>
+                  <input type="text" name="name" required placeholder="예: CR2032 동전 건전지" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                </div>
+                <div>
+                  <label class="block text-[11px] mb-1">구매 날짜</label>
+                  <input type="date" name="purchaseDate" value="${getTodayStr()}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                </div>
               </div>
               <div class="grid grid-cols-2 gap-2">
-                <input type="number" name="packPrice" min="0" placeholder="묶음 구매 금액 (원)" class="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
-                <input type="number" name="lowThreshold" min="0" value="4" placeholder="부족 알림 기준" class="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                <div>
+                  <label class="block text-[11px] mb-1">모델명 (품번)</label>
+                  <input type="text" name="modelName" placeholder="예: CR2032-5P" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                </div>
+                <div>
+                  <label class="block text-[11px] mb-1">구매처</label>
+                  <input type="text" name="purchaseStore" placeholder="예: 쿠팡, 다이소" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                </div>
+              </div>
+              <div class="grid grid-cols-3 gap-2">
+                <div>
+                  <label class="block text-[11px] mb-1">묶음 낱개 개수</label>
+                  <input
+                    type="number"
+                    id="pool-create-qty"
+                    name="quantity"
+                    min="0"
+                    placeholder="예: 16"
+                    oninput="const p=Number(document.getElementById('pool-create-price')?.value||0); const q=Math.max(1,Number(document.getElementById('pool-create-qty')?.value||1)); document.getElementById('pool-unit-preview').textContent = p>0 ? '개당 ' + Math.round(p/q).toLocaleString('ko-KR') + '원' : '금액 입력 시 자동 계산';"
+                    class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                  />
+                </div>
+                <div>
+                  <label class="block text-[11px] mb-1">묶음 총 금액 (원)</label>
+                  <input
+                    type="number"
+                    id="pool-create-price"
+                    name="packPrice"
+                    min="0"
+                    placeholder="예: 11200"
+                    oninput="const p=Number(document.getElementById('pool-create-price')?.value||0); const q=Math.max(1,Number(document.getElementById('pool-create-qty')?.value||1)); document.getElementById('pool-unit-preview').textContent = p>0 ? '개당 ' + Math.round(p/q).toLocaleString('ko-KR') + '원' : '금액 입력 시 자동 계산';"
+                    class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                  />
+                </div>
+                <div>
+                  <label class="block text-[11px] mb-1">부족 알림 기준</label>
+                  <input type="number" name="lowThreshold" min="0" value="4" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                </div>
+              </div>
+              <div class="flex items-center justify-between px-3 py-2 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 text-[11px]">
+                <span class="text-slate-600 dark:text-slate-300">자동 계산 개당 단가:</span>
+                <strong id="pool-unit-preview" class="text-amber-700 dark:text-amber-300">금액 입력 시 자동 계산</strong>
               </div>
               <button type="submit" class="w-full py-2.5 rounded-xl font-bold bg-slate-900 dark:bg-sky-600 text-white cursor-pointer">+ 공용 재고 추가</button>
             </form>
