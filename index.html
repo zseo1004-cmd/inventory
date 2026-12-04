@@ -316,6 +316,8 @@
           id: 'item-fountain-pen',
           kind: 'durable_asset',
           name: '펠리칸 M800 만년필',
+          modelName: 'Souverän M800 (EF)',
+          purchaseStore: '블루블랙 펜샵',
           productVariant: 'EF 닙 · 블랙/그린',
           targetDevice: '서재 필기구함',
           categoryId: 'cat-asset',
@@ -335,7 +337,9 @@
           id: 'item-desktop-pc',
           kind: 'durable_asset',
           name: '작업용 데스크탑 컴퓨터',
-          productVariant: 'Ryzen 9 · 64GB RAM · RTX 4070',
+          modelName: 'Ryzen 9 7900X / RTX 4070',
+          purchaseStore: '컴퓨존',
+          productVariant: '64GB RAM · 2TB NVMe',
           targetDevice: '작업실 책상',
           categoryId: 'cat-asset',
           startDate: d(-820),
@@ -353,6 +357,8 @@
           id: 'item-ink-bottle',
           kind: 'volume_consumable',
           name: '파이롯트 이로시주쿠 월야 병잉크',
+          modelName: 'INK-50-TSU',
+          purchaseStore: '교보문고 핫트랙스',
           productVariant: '50ml 유리병',
           targetDevice: '만년필 잉크',
           parentAssetId: 'item-fountain-pen',
@@ -378,6 +384,8 @@
           id: 'item-toothbrush',
           kind: 'consumable',
           name: '미세모 칫솔',
+          modelName: 'SLIM-SOFT-8P',
+          purchaseStore: '쿠팡 로켓배송',
           productVariant: '8개입 패밀리팩',
           targetDevice: '욕실 컵꽂이',
           batteryKind: 'none',
@@ -399,6 +407,8 @@
           id: 'item-shampoo',
           kind: 'volume_consumable',
           name: '약산성 두피 케어 샴푸',
+          modelName: 'SCALP-1000',
+          purchaseStore: '올리브영 온라인몰',
           productVariant: '1000ml 대용량 펌프',
           targetDevice: '메인 욕실',
           categoryId: 'cat-bath',
@@ -423,6 +433,8 @@
           id: 'item-doorlock-bat',
           kind: 'consumable',
           name: '도어락 건전지 (AA 4개)',
+          modelName: 'LR6-AA',
+          purchaseStore: '다이소',
           productVariant: '알카라인 AA',
           targetDevice: '현관 스마트 도어락',
           batteryKind: 'primary',
@@ -442,6 +454,8 @@
           id: 'item-ipad',
           kind: 'rechargeable_device',
           name: '아이패드 미니',
+          modelName: 'A2567 (6세대)',
+          purchaseStore: '애플 공식 스토어',
           productVariant: 'USB-C 충전',
           targetDevice: '침실·거실 보조태블릿',
           parentAssetId: '',
@@ -982,6 +996,8 @@
       }
 
       const categoryId = String(fd.get('categoryId') || appState.categories[0]?.id || 'cat-living');
+      const modelName = String(fd.get('modelName') || '').trim();
+      const purchaseStore = String(fd.get('purchaseStore') || '').trim();
       const productVariant = String(fd.get('productVariant') || '').trim();
       const targetDevice = String(fd.get('targetDevice') || '').trim();
       const memo = String(fd.get('memo') || '').trim();
@@ -1009,6 +1025,8 @@
           Object.assign(existing, {
             kind,
             name,
+            modelName,
+            purchaseStore,
             productVariant,
             targetDevice,
             categoryId,
@@ -1028,6 +1046,8 @@
             id: uid('asset'),
             kind,
             name,
+            modelName,
+            purchaseStore,
             productVariant,
             targetDevice,
             categoryId,
@@ -1077,6 +1097,8 @@
         Object.assign(existing, {
           kind,
           name,
+          modelName,
+          purchaseStore,
           productVariant,
           targetDevice,
           parentAssetId,
@@ -1139,6 +1161,8 @@
           id: uid('item'),
           kind,
           name,
+          modelName,
+          purchaseStore,
           productVariant,
           targetDevice,
           parentAssetId,
@@ -1748,7 +1772,7 @@
 
       const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
   <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
   <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
@@ -1838,7 +1862,9 @@
             return {
               유형: getKindKoreanName(item.kind),
               물품명: item.name,
-              '사용처/브랜드': [item.targetDevice, item.productVariant].filter(Boolean).join(' · ') || '-',
+              모델명: item.modelName || '-',
+              구매처: item.purchaseStore || '-',
+              '사용처/규격': [item.targetDevice, item.productVariant].filter(Boolean).join(' · ') || '-',
               카테고리: cat.name,
               '현재 상태': m.statusMeta.label,
               '시작일/구매일': item.startDate || '-',
@@ -1878,7 +1904,9 @@
           return {
             유형: getKindKoreanName(item.kind),
             물품명: item.name,
-            '사용처/브랜드': [item.targetDevice, item.productVariant].filter(Boolean).join(' · ') || '-',
+            모델명: item.modelName || '-',
+            구매처: item.purchaseStore || '-',
+            '사용처/규격': [item.targetDevice, item.productVariant].filter(Boolean).join(' · ') || '-',
             카테고리: cat.name,
             '현재 상태': statusLabel,
             '시작일/구매일': item.startDate || '-',
@@ -1902,7 +1930,9 @@
           const m = computeItemMetrics(item);
           return {
             물품명: item.name,
-            '모델/사양': item.productVariant || '-',
+            모델명: item.modelName || '-',
+            구매처: item.purchaseStore || '-',
+            '사양/옵션': item.productVariant || '-',
             보관위치: item.targetDevice || '-',
             카테고리: cat.name,
             '소유 상태': m.statusMeta.label,
@@ -2078,7 +2108,7 @@
         if (status === 'normal' && metrics.status !== 'normal') return false;
         if (status === 'low_stock' && !metrics.isLowStock) return false;
         if (q) {
-          const hay = [item.name, item.targetDevice, item.productVariant, item.memo, item.serialInfo]
+          const hay = [item.name, item.modelName, item.purchaseStore, item.targetDevice, item.productVariant, item.memo, item.serialInfo]
             .filter(Boolean)
             .join(' ')
             .toLowerCase();
@@ -2148,7 +2178,7 @@
                   ${escapeHTML(item.name)}
                 </h3>
                 <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  ${[item.productVariant, item.targetDevice].filter(Boolean).map(escapeHTML).join(' · ') || '주기 없음 (장기 보유 자산)'}
+                  ${[item.modelName, item.purchaseStore ? `🛒 ${item.purchaseStore}` : '', item.productVariant, item.targetDevice].filter(Boolean).map(escapeHTML).join(' · ') || '주기 없음 (장기 보유 자산)'}
                 </p>
               </div>
 
@@ -2282,7 +2312,7 @@
                 ${escapeHTML(item.name)}
               </h3>
               <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                ${[item.targetDevice, item.productVariant].filter(Boolean).map(escapeHTML).join(' · ') || '사용처 미지정'}
+                ${[item.modelName, item.purchaseStore ? `🛒 ${item.purchaseStore}` : '', item.targetDevice, item.productVariant].filter(Boolean).map(escapeHTML).join(' · ') || '사용처 미지정'}
                 ${parentAsset ? ` · 🔗 ${escapeHTML(parentAsset.name)}` : ''}
               </p>
             </div>
@@ -2602,7 +2632,7 @@
                   type="text"
                   value="${escapeHTML(appState.filters.search)}"
                   oninput="setSearchFilter(this.value)"
-                  placeholder="물품명, 기기, 모델 검색..."
+                  placeholder="물품명, 모델명, 구매처 검색..."
                   class="w-full sm:w-52 px-3 py-1.5 rounded-xl text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 focus:outline-none focus:border-sky-500"
                 />
                 <select
@@ -2779,11 +2809,22 @@
 
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
+                  <label class="block font-semibold mb-1">모델명 (품번)</label>
+                  <input type="text" name="modelName" value="${escapeHTML(item?.modelName || '')}" placeholder="예: M800 / A2567 / LR6-AA" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                </div>
+                <div>
+                  <label class="block font-semibold mb-1">구매처</label>
+                  <input type="text" name="purchaseStore" value="${escapeHTML(item?.purchaseStore || '')}" placeholder="예: 쿠팡, 공식 스토어, 다이소" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
                   <label class="block font-semibold mb-1">사용처 / 보관위치</label>
                   <input type="text" name="targetDevice" value="${escapeHTML(item?.targetDevice || '')}" placeholder="예: 도어락, 메인 욕실, 서재" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
                 </div>
                 <div>
-                  <label class="block font-semibold mb-1">제품명 / 모델·규격</label>
+                  <label class="block font-semibold mb-1">세부 규격 / 옵션</label>
                   <input type="text" name="productVariant" value="${escapeHTML(item?.productVariant || '')}" placeholder="예: 8개입 팩 / EF닙 / 1000ml" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
                 </div>
               </div>
@@ -3023,8 +3064,8 @@
                   </div>
                 </div>
                 <div>
-                  <label class="block font-semibold mb-1">시리얼 번호 / 구매처 정보</label>
-                  <input type="text" name="serialInfo" value="${escapeHTML(item?.serialInfo || '')}" placeholder="예: SN-12345 / 공식 스토어 구매" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                  <label class="block font-semibold mb-1">시리얼 번호 / 영수증 메모</label>
+                  <input type="text" name="serialInfo" value="${escapeHTML(item?.serialInfo || '')}" placeholder="예: SN-12345 / 영수증 보관함" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
                 </div>
               </div>
 
@@ -3181,7 +3222,7 @@
                     <span class="text-xs text-slate-400">${escapeHTML(cat.name)}</span>
                   </div>
                   <h2 class="text-lg font-extrabold">${escapeHTML(item.name)}</h2>
-                  <p class="text-xs text-slate-500">${[item.productVariant, item.targetDevice, item.serialInfo].filter(Boolean).map(escapeHTML).join(' · ')}</p>
+                  <p class="text-xs text-slate-500">${[item.modelName, item.purchaseStore ? `🛒 ${item.purchaseStore}` : '', item.productVariant, item.targetDevice, item.serialInfo].filter(Boolean).map(escapeHTML).join(' · ')}</p>
                 </div>
                 <button type="button" onclick="closeDetailModal()" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 cursor-pointer">✕</button>
               </div>
@@ -3291,7 +3332,7 @@
                   <span class="text-xs text-slate-400">· ${escapeHTML(cat.name)}</span>
                 </div>
                 <h2 class="text-lg font-extrabold">${escapeHTML(item.name)}</h2>
-                <p class="text-xs text-slate-500">${[item.targetDevice, item.productVariant].filter(Boolean).map(escapeHTML).join(' · ')}</p>
+                <p class="text-xs text-slate-500">${[item.modelName, item.purchaseStore ? `🛒 ${item.purchaseStore}` : '', item.targetDevice, item.productVariant].filter(Boolean).map(escapeHTML).join(' · ')}</p>
               </div>
               <button type="button" onclick="closeDetailModal()" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 cursor-pointer">✕</button>
             </div>
