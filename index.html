@@ -737,7 +737,7 @@
 
     function getParentAssetById(id) {
       if (!id) return null;
-      return appState.items.find((i) => i.id === id && i.kind === 'durable_asset') || null;
+      return appState.items.find((i) => i.id === id && (i.kind === 'durable_asset' || i.kind === 'rechargeable_device')) || null;
     }
 
     function computePurchaseStats(purchaseLogs, fallbackUnitPrice, currentQty = null) {
@@ -961,6 +961,7 @@
           ? Math.round(devicePurchasePrice / chargeCount)
           : null;
 
+        const linkedChildren = appState.items.filter((child) => child.parentAssetId === item.id && !child.isArchived);
         batteryPred = {
           targetPct,
           hasDrainRatePrediction,
@@ -968,7 +969,8 @@
           estimatedCurrentPct,
           chargeCount,
           purchasePrice: devicePurchasePrice,
-          costPerCharge
+          costPerCharge,
+          linkedChildren
         };
       }
 
@@ -3265,6 +3267,26 @@
             }
 
             ${
+              metrics.isDevice && metrics.batteryPred?.linkedChildren?.length > 0
+                ? `<div class="space-y-2">
+                    <h3 class="text-xs font-bold text-slate-500">🔗 연결된 소모품 / 부속품 (${metrics.batteryPred.linkedChildren.length})</h3>
+                    <div class="space-y-1.5">
+                      ${metrics.batteryPred.linkedChildren
+                        .map((child) => {
+                          const cm = computeItemMetrics(child);
+                          return `
+                            <div class="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 text-xs">
+                              <span class="font-semibold">${escapeHTML(child.name)}</span>
+                              <span class="text-slate-500">${cm.dDayLabel} (${cm.nextDueDate})</span>
+                            </div>`;
+                        })
+                        .join('')}
+                    </div>
+                  </div>`
+                : ''
+            }
+
+            ${
               metrics.refillEnabled
                 ? `<div class="rounded-xl bg-fuchsia-50/80 dark:bg-fuchsia-950/30 border border-fuchsia-200/70 dark:border-fuchsia-800/50 px-3 py-2 flex items-center justify-between gap-2 text-xs">
                     <div class="text-fuchsia-900 dark:text-fuchsia-200 min-w-0 truncate">
@@ -3798,7 +3820,7 @@
       const existingOwnedDays = sourceTemplate ? Math.max(0, diffDaysStr(sourceTemplate.startDate, getTodayStr())) : 0;
       const defaultApproxYears = Math.floor(existingOwnedDays / 365);
       const defaultApproxMonths = Math.floor((existingOwnedDays % 365) / 30);
-      const assets = appState.items.filter((i) => i.kind === 'durable_asset' && i.id !== editItemId);
+      const assets = appState.items.filter((i) => (i.kind === 'durable_asset' || i.kind === 'rechargeable_device') && i.id !== editItemId);
 
       return `
         <div class="fixed inset-0 z-40 bg-slate-950/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 animate-fade-in" onclick="closeItemFormModal()">
@@ -3928,11 +3950,11 @@
                 ${
                   assets.length > 0
                     ? `<div>
-                        <label class="block font-semibold mb-1.5">연결할 보유 물품 (본체 선택 · 선택사항)</label>
+                        <label class="block font-semibold mb-1.5">연결할 본체 (보유 물품 · 충전 전자기기 선택)</label>
                         <select name="parentAssetId" class="w-full px-3 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
                           <option value="">연결 안 함</option>
                           ${assets
-                            .map((a) => `<option value="${a.id}" ${sourceTemplate?.parentAssetId === a.id ? 'selected' : ''}>💎 ${escapeHTML(a.name)}</option>`)
+                            .map((a) => `<option value="${a.id}" ${sourceTemplate?.parentAssetId === a.id ? 'selected' : ''}>${a.kind === 'rechargeable_device' ? '🔌' : '💎'} ${escapeHTML(a.name)}</option>`)
                             .join('')}
                         </select>
                       </div>`
