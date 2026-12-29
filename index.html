@@ -955,11 +955,20 @@
           effectiveCycleDays = Math.max(1, elapsedDays + remDaysToTarget);
         }
 
+        const chargeCount = itemHistories.length;
+        const devicePurchasePrice = Math.max(0, Number(item.purchasePrice) || 0);
+        const costPerCharge = devicePurchasePrice > 0 && chargeCount > 0
+          ? Math.round(devicePurchasePrice / chargeCount)
+          : null;
+
         batteryPred = {
           targetPct,
           hasDrainRatePrediction,
           dailyDrainPct,
-          estimatedCurrentPct
+          estimatedCurrentPct,
+          chargeCount,
+          purchasePrice: devicePurchasePrice,
+          costPerCharge
         };
       }
 
@@ -1507,6 +1516,10 @@
       renderApp();
       showToast('리필 기록이 삭제되었습니다.', 'info');
     }
+    function openMaintenanceLogModal(itemId, editLogId = null) {
+      appState.modals.maintenanceLog = { open: true, itemId, editLogId };
+      renderApp();
+    }
     function closeMaintenanceLogModal() {
       appState.modals.maintenanceLog = { open: false, itemId: null, editLogId: null };
       renderApp();
@@ -1588,10 +1601,6 @@
       saveState();
       renderApp();
       showToast(`카테고리 '${name}'이(가) 수정되었습니다.`, 'success');
-    }
-    function closeCategoriesModal() {
-      appState.modals.categories = { open: false };
-      renderApp();
     }
 
     function openConfirmModal({ title, message, confirmText = '확인', danger = true, onConfirm }) {
@@ -1786,6 +1795,7 @@
       const volumeAmount = kind === 'volume_consumable' ? Math.max(0.1, Number(fd.get('volumeAmount')) || 500) : null;
       const volumeUnit = kind === 'volume_consumable' ? String(fd.get('volumeUnit') || 'ml') : null;
       const targetBatteryPct = kind === 'rechargeable_device' ? Math.max(0, Math.min(80, Number(fd.get('targetBatteryPct') ?? 20))) : null;
+      const devicePurchasePrice = kind === 'rechargeable_device' ? Math.max(0, Number(fd.get('devicePurchasePrice')) || 0) : null;
       const refillEnabled = (kind === 'consumable' || kind === 'volume_consumable') && fd.get('refillEnabled') === 'on';
       const refillDefaultAmount = refillEnabled ? Math.max(0.1, Number(fd.get('refillDefaultAmount')) || 2) : null;
       const refillUnit = refillEnabled ? String(fd.get('refillUnit') || 'ml') : null;
@@ -1812,6 +1822,7 @@
           volumeAmount,
           volumeUnit,
           targetBatteryPct,
+          ...(kind === 'rechargeable_device' ? { purchasePrice: devicePurchasePrice } : {}),
           replaceQty,
           stockCount,
           lowThreshold,
@@ -1894,6 +1905,7 @@
           volumeAmount,
           volumeUnit,
           targetBatteryPct,
+          ...(kind === 'rechargeable_device' ? { purchasePrice: devicePurchasePrice } : {}),
           replaceQty,
           stockCount: initialStockCount,
           lowThreshold,
@@ -3294,6 +3306,20 @@
                       }
                     </span>
                   </div>`
+                : metrics.isDevice && metrics.batteryPred
+                ? `<div class="rounded-xl bg-violet-50/70 dark:bg-violet-950/30 border border-violet-200/70 dark:border-violet-800/50 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span class="text-violet-800 dark:text-violet-300">
+                      총 충전 <strong>${metrics.batteryPred.chargeCount}회</strong>
+                      ${metrics.batteryPred.purchasePrice > 0 ? ` · 구매가 ${formatKRW(metrics.batteryPred.purchasePrice)}` : ''}
+                    </span>
+                    <span class="font-semibold text-violet-700 dark:text-violet-300 tabular-nums">
+                      ${metrics.batteryPred.costPerCharge !== null
+                        ? `1회당 ${formatKRW(metrics.batteryPred.costPerCharge)}`
+                        : metrics.batteryPred.purchasePrice > 0
+                        ? '첫 충전 후 산출'
+                        : '구매가 미입력'}
+                    </span>
+                  </div>`
                 : ''
             }
           </div>
@@ -3931,9 +3957,16 @@
               </div>
 
               <!-- 충전기기 전용 -->
-              <div class="kind-section kind-rechargeable_device ${defaultKind === 'rechargeable_device' ? '' : 'hidden'}">
-                <label class="block font-semibold mb-1.5">권장 충전 기준 잔량 (%)</label>
-                <input type="number" name="targetBatteryPct" min="0" max="80" value="${sourceTemplate?.targetBatteryPct ?? 20}" class="w-full px-3 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+              <div class="kind-section kind-rechargeable_device grid grid-cols-1 sm:grid-cols-2 gap-3 items-end ${defaultKind === 'rechargeable_device' ? '' : 'hidden'}">
+                <div>
+                  <label class="block font-semibold mb-1.5">권장 충전 기준 잔량 (%)</label>
+                  <input type="number" name="targetBatteryPct" min="0" max="80" value="${sourceTemplate?.targetBatteryPct ?? 20}" class="w-full px-3 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                </div>
+                <div>
+                  <label class="block font-semibold mb-1.5">구매가 (원 · 선택)</label>
+                  <input type="number" name="devicePurchasePrice" min="0" value="${sourceTemplate?.purchasePrice ?? ''}" placeholder="예: 45000" class="w-full px-3 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                  <p class="text-[10px] text-slate-400 mt-1">입력 시 총 충전 횟수 기준 1회 충전당 비용이 표시됩니다.</p>
+                </div>
               </div>
 
               <!-- 일반 소모품 건전지 & 공용 재고 연결 -->
@@ -4003,6 +4036,162 @@
                     </div>
                   </div>
                   <p class="text-[11px] text-fuchsia-700/90 dark:text-fuchsia-300/80">액상·잉크를 채울 때마다 [+ 리필] 버튼을 누르면 누적 ml/횟수가 합산되고, 교체 시 1개당 평균 수명이 자동 계산됩니다.</p>
+                </div>
+
+                ${
+                  item
+                    ? `<div class="rounded-xl bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200/70 dark:border-sky-800/50 p-3 space-y-2.5">
+                        <div class="font-bold text-sky-900 dark:text-sky-200">📦 현재 재고 · 알림 기준 설정</div>
+                        <div class="grid grid-cols-3 gap-2.5 items-end">
+                          <div>
+                            <label class="block text-[11px] font-semibold mb-1 truncate">현재 여분 재고 (개)</label>
+                            <input type="number" name="stockCount" min="0" value="${item.stockCount ?? 0}" class="w-full px-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                          </div>
+                          <div>
+                            <label class="block text-[11px] font-semibold mb-1 truncate">1회 교체 수량 (개)</label>
+                            <input type="number" name="replaceQty" min="1" value="${item.replaceQty ?? 1}" class="w-full px-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                          </div>
+                          <div>
+                            <label class="block text-[11px] font-semibold mb-1 truncate">재고 부족 알림 기준</label>
+                            <input type="number" name="lowThreshold" min="0" value="${item.lowThreshold ?? 1}" class="w-full px-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                          </div>
+                        </div>
+                      </div>`
+                    : `<div class="rounded-xl bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200/70 dark:border-sky-800/50 p-3 space-y-2.5">
+                        <div class="flex items-center justify-between">
+                          <span class="font-bold text-sky-900 dark:text-sky-200">💰 묶음 구매 단가 · 재고 설정</span>
+                          <span id="form-unit-price-preview" class="text-[11px] font-bold text-sky-700 dark:text-sky-300 tabular-nums">개당 단가: -</span>
+                        </div>
+                        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
+                          <div>
+                            <label class="block text-[11px] font-semibold mb-1">가격 구분</label>
+                            <select
+                              name="priceSource"
+                              id="form-price-source"
+                              onchange="const v=this.value; const wrap=document.getElementById('form-bundle-price-wrap'); if(wrap) wrap.classList.toggle('hidden', v!=='paid'); const pv=document.getElementById('form-unit-price-preview'); if(pv){ if(v==='gift') pv.textContent='🎁 선물 받음'; else if(v==='unknown') pv.textContent='❓ 가격 미상'; else { const p=Number(document.getElementById('form-bundle-price')?.value||0); const q=Math.max(1,Number(document.getElementById('form-bundle-qty')?.value||1)); pv.textContent = p>0 ? '개당 단가: ' + Math.round(p/q).toLocaleString('ko-KR') + '원' : '개당 단가: -'; } }"
+                              class="w-full px-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold"
+                            >
+                              <option value="paid" ${defaultPriceSource === 'paid' ? 'selected' : ''}>직접 결제</option>
+                              <option value="gift" ${defaultPriceSource === 'gift' ? 'selected' : ''}>선물 받음</option>
+                              <option value="unknown" ${defaultPriceSource === 'unknown' ? 'selected' : ''}>가격 미상</option>
+                            </select>
+                          </div>
+                          <div id="form-bundle-price-wrap" class="${defaultPriceSource === 'paid' ? '' : 'hidden'}">
+                            <label class="block text-[11px] font-semibold mb-1">묶음 총 구매 금액 (원)</label>
+                            <input
+                              type="number"
+                              id="form-bundle-price"
+                              name="bundlePrice"
+                              min="0"
+                              placeholder="예: 12000"
+                              oninput="const p=Number(this.value||0); const q=Math.max(1,Number(document.getElementById('form-bundle-qty')?.value||1)); const pv=document.getElementById('form-unit-price-preview'); if(pv) pv.textContent = p>0 ? '개당 단가: ' + Math.round(p/q).toLocaleString('ko-KR') + '원' : '개당 단가: -';"
+                              class="w-full px-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                            />
+                          </div>
+                          <div>
+                            <label class="block text-[11px] font-semibold mb-1">구매 수량 (개)</label>
+                            <input
+                              type="number"
+                              id="form-bundle-qty"
+                              name="bundleQty"
+                              min="1"
+                              value="1"
+                              oninput="const src=document.getElementById('form-price-source')?.value||'paid'; const pv=document.getElementById('form-unit-price-preview'); if(src==='paid' && pv){ const p=Number(document.getElementById('form-bundle-price')?.value||0); const q=Math.max(1,Number(this.value||1)); pv.textContent = p>0 ? '개당 단가: ' + Math.round(p/q).toLocaleString('ko-KR') + '원' : '개당 단가: -'; }"
+                              class="w-full px-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                            />
+                          </div>
+                        </div>
+                        <div class="grid grid-cols-2 gap-2.5 items-end">
+                          <div>
+                            <label class="block text-[11px] font-semibold mb-1">1회 교체 수량 (개)</label>
+                            <input type="number" name="replaceQty" min="1" value="${sourceTemplate?.replaceQty ?? 1}" class="w-full px-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                          </div>
+                          <div>
+                            <label class="block text-[11px] font-semibold mb-1">재고 부족 알림 기준 (개)</label>
+                            <input type="number" name="lowThreshold" min="0" value="${sourceTemplate?.lowThreshold ?? 1}" class="w-full px-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                          </div>
+                        </div>
+                      </div>`
+                }
+              </div>
+
+              <!-- 보유 물품 (내구재) 전용 -->
+              <div class="kind-section kind-durable_asset space-y-3 ${defaultKind === 'durable_asset' ? '' : 'hidden'}">
+                <div class="rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/70 dark:border-indigo-800/50 p-3 space-y-2.5">
+                  <div class="font-bold text-indigo-900 dark:text-indigo-200">💎 보유 물품 (내구재) 상세 정보</div>
+
+                  <div>
+                    <label class="block text-[11px] font-semibold mb-1">구매일 입력 방식</label>
+                    <select
+                      name="purchaseDateMode"
+                      onchange="document.querySelectorAll('.asset-date-box').forEach(el=>el.classList.add('hidden')); document.getElementById('asset-date-'+this.value)?.classList.remove('hidden');"
+                      class="w-full px-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold"
+                    >
+                      <option value="exact" ${defaultPurchaseDateMode === 'exact' ? 'selected' : ''}>📅 정확한 날짜</option>
+                      <option value="approx" ${defaultPurchaseDateMode === 'approx' ? 'selected' : ''}>🗓️ 대략적 기간 (약 N년 M개월 전)</option>
+                      <option value="unknown" ${defaultPurchaseDateMode === 'unknown' ? 'selected' : ''}>❓ 구매일 미상</option>
+                    </select>
+                  </div>
+
+                  <div id="asset-date-exact" class="asset-date-box ${defaultPurchaseDateMode === 'exact' ? '' : 'hidden'}">
+                    <label class="block text-[11px] font-semibold mb-1">구매일</label>
+                    <input type="date" name="startDate" value="${sourceTemplate?.startDate || getTodayStr()}" class="w-full px-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                  </div>
+
+                  <div id="asset-date-approx" class="asset-date-box grid grid-cols-2 gap-2.5 ${defaultPurchaseDateMode === 'approx' ? '' : 'hidden'}">
+                    <div>
+                      <label class="block text-[11px] font-semibold mb-1">약 몇 년 전</label>
+                      <input type="number" name="approxYears" min="0" value="${defaultApproxYears}" class="w-full px-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                    </div>
+                    <div>
+                      <label class="block text-[11px] font-semibold mb-1">몇 개월 전</label>
+                      <input type="number" name="approxMonths" min="0" max="11" value="${defaultApproxMonths}" class="w-full px-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                    </div>
+                  </div>
+
+                  <div id="asset-date-unknown" class="asset-date-box ${defaultPurchaseDateMode === 'unknown' ? '' : 'hidden'}">
+                    <p class="text-[11px] text-indigo-700 dark:text-indigo-300">구매일이 기록되지 않습니다. 오늘부터 기록 기간이 집계됩니다.</p>
+                  </div>
+
+                  <div class="grid grid-cols-2 gap-2.5 items-end">
+                    <div>
+                      <label class="block text-[11px] font-semibold mb-1">가격 구분</label>
+                      <select
+                        name="priceSource"
+                        onchange="const wrap=document.getElementById('asset-price-wrap'); if(wrap) wrap.classList.toggle('hidden', this.value!=='paid');"
+                        class="w-full px-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold"
+                      >
+                        <option value="paid" ${defaultPriceSource === 'paid' ? 'selected' : ''}>직접 결제</option>
+                        <option value="gift" ${defaultPriceSource === 'gift' ? 'selected' : ''}>선물 받음</option>
+                        <option value="unknown" ${defaultPriceSource === 'unknown' ? 'selected' : ''}>가격 미상</option>
+                      </select>
+                    </div>
+                    <div id="asset-price-wrap" class="${defaultPriceSource === 'paid' ? '' : 'hidden'}">
+                      <label class="block text-[11px] font-semibold mb-1">초기 구매가 (원)</label>
+                      <input type="number" name="purchasePrice" min="0" value="${sourceTemplate?.purchasePrice ?? 0}" class="w-full px-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                    </div>
+                  </div>
+
+                  <div class="grid grid-cols-2 gap-2.5 items-end">
+                    <div>
+                      <label class="block text-[11px] font-semibold mb-1">소유 상태</label>
+                      <select
+                        name="assetStatus"
+                        onchange="const sWrap=document.getElementById('asset-sale-price-wrap'); if(sWrap) sWrap.classList.toggle('hidden', this.value!=='sold');"
+                        class="w-full px-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold"
+                      >
+                        <option value="active" ${(sourceTemplate?.assetStatus || 'active') === 'active' ? 'selected' : ''}>사용 중</option>
+                        <option value="stored" ${sourceTemplate?.assetStatus === 'stored' ? 'selected' : ''}>보관</option>
+                        <option value="repair" ${sourceTemplate?.assetStatus === 'repair' ? 'selected' : ''}>수리</option>
+                        <option value="sold" ${sourceTemplate?.assetStatus === 'sold' ? 'selected' : ''}>판매</option>
+                        <option value="disposed" ${sourceTemplate?.assetStatus === 'disposed' ? 'selected' : ''}>폐기</option>
+                      </select>
+                    </div>
+                    <div id="asset-sale-price-wrap" class="${sourceTemplate?.assetStatus === 'sold' ? '' : 'hidden'}">
+                      <label class="block text-[11px] font-semibold mb-1">중고 판매가 (원)</label>
+                      <input type="number" name="salePrice" min="0" value="${sourceTemplate?.salePrice ?? 0}" class="w-full px-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                    </div>
+                  </div>
                 </div>
 
                 <div class="grid grid-cols-2 gap-3 items-end">
