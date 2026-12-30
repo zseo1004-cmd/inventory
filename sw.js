@@ -1,5 +1,5 @@
 // 업데이트할 때마다 아래 버전을 올려주세요 (예: v2 → v3)
-const CACHE_VERSION = 'v7';
+const CACHE_VERSION = 'v8';
 const CACHE_NAME = 'charge-note-' + CACHE_VERSION;
 
 const CORE_ASSETS = ['./', './index.html'];
