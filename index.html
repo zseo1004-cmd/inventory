@@ -908,7 +908,12 @@
           estimatedRemainingPct = isStandby ? 100 : Math.max(0, Math.min(100, Math.round(100 - (elapsedDays / effectiveCycleDays) * 100)));
         }
 
-        const lLogs = Array.isArray(item.levelLogs) ? [...item.levelLogs].sort((a, b) => String(b.date).localeCompare(String(a.date))) : [];
+        const lLogs = Array.isArray(item.levelLogs)
+          ? item.levelLogs
+              .map((l, idx) => ({ l, idx }))
+              .sort((a, b) => String(b.l.date).localeCompare(String(a.l.date)) || b.idx - a.idx)
+              .map((x) => x.l)
+          : [];
         const latestLevel = lLogs[0] || null;
         if (!isStandby && latestLevel && latestLevel.date >= item.startDate) {
           const daysToCheck = Math.max(1, diffDaysStr(item.startDate, latestLevel.date));
@@ -939,7 +944,12 @@
       let batteryPred = null;
       if (isDevice) {
         const targetPct = Math.max(0, Math.min(80, Number(item.targetBatteryPct ?? 20)));
-        const lLogs = Array.isArray(item.levelLogs) ? [...item.levelLogs].sort((a, b) => String(b.date).localeCompare(String(a.date))) : [];
+        const lLogs = Array.isArray(item.levelLogs)
+          ? item.levelLogs
+              .map((l, idx) => ({ l, idx }))
+              .sort((a, b) => String(b.l.date).localeCompare(String(a.l.date)) || b.idx - a.idx)
+              .map((x) => x.l)
+          : [];
         const latestLevel = lLogs[0] || null;
 
         let hasDrainRatePrediction = false;
@@ -961,10 +971,8 @@
         }
 
         const chargeCount = itemHistories.length;
-        const devicePurchasePrice = Math.max(0, Number(item.purchasePrice) || 0);
-        const costPerCharge = devicePurchasePrice > 0 && chargeCount > 0
-          ? Math.round(devicePurchasePrice / chargeCount)
-          : null;
+        const devicePriceSource = item.priceSource || 'paid';
+        const devicePurchasePrice = devicePriceSource === 'paid' ? Math.max(0, Number(item.purchasePrice) || 0) : 0;
 
         const linkedChildren = appState.items.filter((child) => child.parentAssetId === item.id && !child.isArchived);
         batteryPred = {
@@ -973,8 +981,8 @@
           dailyDrainPct,
           estimatedCurrentPct,
           chargeCount,
+          priceSource: devicePriceSource,
           purchasePrice: devicePurchasePrice,
-          costPerCharge,
           linkedChildren
         };
       }
@@ -1831,7 +1839,8 @@
       const volumeAmount = kind === 'volume_consumable' ? Math.max(0.1, Number(fd.get('volumeAmount')) || 500) : null;
       const volumeUnit = kind === 'volume_consumable' ? String(fd.get('volumeUnit') || 'ml') : null;
       const targetBatteryPct = kind === 'rechargeable_device' ? Math.max(0, Math.min(80, Number(fd.get('targetBatteryPct') ?? 20))) : null;
-      const devicePurchasePrice = kind === 'rechargeable_device' ? Math.max(0, Number(fd.get('devicePurchasePrice')) || 0) : null;
+      const devicePriceSource = kind === 'rechargeable_device' ? String(fd.get('devicePriceSource') || 'paid') : null;
+      const devicePurchasePrice = kind === 'rechargeable_device' && devicePriceSource === 'paid' ? Math.max(0, Number(fd.get('devicePurchasePrice')) || 0) : 0;
       const refillEnabled = (kind === 'consumable' || kind === 'volume_consumable') && fd.get('refillEnabled') === 'on';
       const refillDefaultAmount = refillEnabled ? Math.max(0.1, Number(fd.get('refillDefaultAmount')) || 2) : null;
       const refillUnit = refillEnabled ? String(fd.get('refillUnit') || 'ml') : null;
@@ -1858,7 +1867,7 @@
           volumeAmount,
           volumeUnit,
           targetBatteryPct,
-          ...(kind === 'rechargeable_device' ? { purchasePrice: devicePurchasePrice } : {}),
+          ...(kind === 'rechargeable_device' ? { priceSource: devicePriceSource, purchasePrice: devicePurchasePrice } : {}),
           replaceQty,
           stockCount,
           lowThreshold,
@@ -1941,7 +1950,7 @@
           volumeAmount,
           volumeUnit,
           targetBatteryPct,
-          ...(kind === 'rechargeable_device' ? { purchasePrice: devicePurchasePrice } : {}),
+          ...(kind === 'rechargeable_device' ? { priceSource: devicePriceSource, purchasePrice: devicePurchasePrice } : {}),
           replaceQty,
           stockCount: initialStockCount,
           lowThreshold,
@@ -1949,7 +1958,7 @@
           refillDefaultAmount,
           refillUnit,
           refillLogs: [],
-          priceSource,
+          priceSource: kind === 'rechargeable_device' ? devicePriceSource : priceSource,
           unitPrice,
           purchaseLogs,
           levelLogs: [],
@@ -2184,7 +2193,10 @@
 
       const fd = new FormData(e.target);
       const date = String(fd.get('date') || getTodayStr());
-      const remainingPct = Math.max(0, Math.min(100, Number(fd.get('remainingPct')) || 50));
+      const rawPct = fd.get('remainingPct');
+      const remainingPct = rawPct !== null && rawPct !== '' && !isNaN(Number(rawPct))
+        ? Math.max(0, Math.min(100, Number(rawPct)))
+        : 50;
       const note = String(fd.get('note') || '').trim();
 
       item.levelLogs = item.levelLogs || [];
@@ -3400,14 +3412,17 @@
                 ? `<div class="rounded-xl bg-violet-50/70 dark:bg-violet-950/30 border border-violet-200/70 dark:border-violet-800/50 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
                     <span class="text-violet-800 dark:text-violet-300">
                       총 충전 <strong>${metrics.batteryPred.chargeCount}회</strong>
-                      ${metrics.batteryPred.purchasePrice > 0 ? ` · 구매가 ${formatKRW(metrics.batteryPred.purchasePrice)}` : ''}
                     </span>
                     <span class="font-semibold text-violet-700 dark:text-violet-300 tabular-nums">
-                      ${metrics.batteryPred.costPerCharge !== null
-                        ? `1회당 ${formatKRW(metrics.batteryPred.costPerCharge)}`
-                        : metrics.batteryPred.purchasePrice > 0
-                        ? '첫 충전 후 산출'
-                        : '구매가 미입력'}
+                      ${
+                        metrics.batteryPred.priceSource === 'gift'
+                          ? '🎁 선물 받음'
+                          : metrics.batteryPred.priceSource === 'unknown'
+                          ? '❓ 가격 미상'
+                          : metrics.batteryPred.purchasePrice > 0
+                          ? `구매가 ${formatKRW(metrics.batteryPred.purchasePrice)}`
+                          : '구매가 미입력'
+                      }
                     </span>
                   </div>`
                 : ''
@@ -4082,15 +4097,28 @@
               </div>
 
               <!-- 충전기기 전용 -->
-              <div class="kind-section kind-rechargeable_device grid grid-cols-1 sm:grid-cols-2 gap-3 items-end ${defaultKind === 'rechargeable_device' ? '' : 'hidden'}">
+              <div class="kind-section kind-rechargeable_device space-y-3 ${defaultKind === 'rechargeable_device' ? '' : 'hidden'}">
                 <div>
                   <label class="block font-semibold mb-1.5">권장 충전 기준 잔량 (%)</label>
                   <input type="number" name="targetBatteryPct" min="0" max="80" value="${sourceTemplate?.targetBatteryPct ?? 20}" class="w-full px-3 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
                 </div>
-                <div>
-                  <label class="block font-semibold mb-1.5">구매가 (원 · 선택)</label>
-                  <input type="number" name="devicePurchasePrice" min="0" value="${sourceTemplate?.purchasePrice ?? ''}" placeholder="예: 45000" class="w-full px-3 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
-                  <p class="text-[10px] text-slate-400 mt-1">입력 시 총 충전 횟수 기준 1회 충전당 비용이 표시됩니다.</p>
+                <div class="rounded-xl bg-violet-50/70 dark:bg-violet-950/30 border border-violet-200/70 dark:border-violet-800/50 p-3 grid grid-cols-2 gap-2.5 items-end">
+                  <div>
+                    <label class="block text-[11px] font-semibold mb-1">가격 구분</label>
+                    <select
+                      name="devicePriceSource"
+                      onchange="const wrap=document.getElementById('device-price-wrap'); if(wrap) wrap.classList.toggle('hidden', this.value!=='paid');"
+                      class="w-full px-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold"
+                    >
+                      <option value="paid" ${defaultPriceSource === 'paid' ? 'selected' : ''}>직접 결제</option>
+                      <option value="gift" ${defaultPriceSource === 'gift' ? 'selected' : ''}>선물 받음</option>
+                      <option value="unknown" ${defaultPriceSource === 'unknown' ? 'selected' : ''}>가격 미상</option>
+                    </select>
+                  </div>
+                  <div id="device-price-wrap" class="${defaultPriceSource === 'paid' ? '' : 'hidden'}">
+                    <label class="block text-[11px] font-semibold mb-1">초기 구매가 (원)</label>
+                    <input type="number" name="devicePurchasePrice" min="0" value="${sourceTemplate?.purchasePrice ?? 0}" placeholder="예: 45000" class="w-full px-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+                  </div>
                 </div>
               </div>
 
